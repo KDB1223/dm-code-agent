@@ -351,6 +351,48 @@ def _shell_output_preview(output: str) -> str:
     return flat[: _SHELL_OUTPUT_PREVIEW - 3] + "..."
 
 
+def _pytest_text_lines(label: str, value: str) -> list[str]:
+    """Show a recorded pytest string without stripping it.
+
+    A value with no newline stays on the ``{label}:`` line, including
+    an empty or whitespace-only string. A value that contains a newline
+    is indented under a ``{label}:`` label. Each piece from ``split`` on
+    ``\\n`` is kept, including a trailing empty piece, so a trailing
+    newline stays visible. Other whitespace is not rewritten. This is
+    the same treatment ``format_shell`` uses for a command.
+    """
+    if "\n" not in value:
+        return [f"  {label}: {value}"]
+    lines = [f"  {label}:"]
+    lines.extend(f"    {line}" for line in value.split("\n"))
+    return lines
+
+
+def _pytest_result_line(item: dict[str, Any]) -> str | None:
+    """The ``result:`` line, or None when ``pytest_status`` was not parsed.
+
+    ``exit_code=?`` stands in for a null or non-int code, including a
+    bool. Count fields are printed only when they are ints. Bools are
+    not ints. A parsed header has all three counts, so the line then
+    shows every count, including a recorded 0.
+    """
+    status = item.get("pytest_status")
+    if not isinstance(status, str):
+        return None
+    parts = [f"result: {status}"]
+    code = item.get("exit_code")
+    if isinstance(code, bool) or not isinstance(code, int):
+        parts.append("exit_code=?")
+    else:
+        parts.append(f"exit_code={code}")
+    for name in ("passed", "failed", "errors"):
+        value = item.get(name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        parts.append(f"{name}={value}")
+    return "  " + " ".join(parts)
+
+
 def _shell_command_lines(command: str) -> list[str]:
     """Show the recorded command without stripping it.
 
@@ -424,6 +466,86 @@ def format_shell(payload: dict[str, Any]) -> str:
             lines.extend(_shell_command_lines(command))
         else:
             lines.append("  command: (none)")
+        output = item.get("output")
+        if isinstance(output, str):
+            preview = _shell_output_preview(output)
+            if preview == "":
+                lines.append("  output:")
+            else:
+                lines.append(f"  output: {preview}")
+        blocks.append("\n".join(lines))
+    if not blocks:
+        return head
+    return head + "\n" + "\n\n".join(blocks) + "\n"
+
+
+def format_pytest(payload: dict[str, Any]) -> str:
+    """Text for ``sessions pytest``. Field order is fixed.
+
+    The first line names the session. A missing id is ``(unknown)``.
+    The next line is ``pytest calls={n} ok={n_ok} failed={n_failed}
+    unpaired={n_unpaired}``. Counts come from the payload. A bool or
+    other non-int count is printed as 0. Zero calls are those two lines
+    and a trailing newline, with no extra blank line.
+
+    Otherwise a blank line, then one block per call in payload order.
+    Blocks are separated by one blank line, and a trailing newline
+    follows the last block. A non-list ``calls`` value is empty. An
+    entry that is not a dict is skipped. The summary counts are not
+    recomputed from the blocks.
+
+    A block starts with ``step={step} call_id={call_id} status={status}``.
+    A missing step is ``step=?``. A null call id is ``call_id=(none)``.
+    A logged timeout is appended as ``timeout={timeout}`` when it is an
+    int or a float and not a bool. The path follows. A null path is
+    ``path: (none)``. A string path is printed as recorded, including
+    an empty or whitespace-only string. A path that contains a newline
+    is indented the same way ``format_shell`` indents a command. A
+    keyword line is printed only when ``keyword`` is a string. The
+    ``result:`` line is omitted when ``pytest_status`` is null. An
+    output line is printed only when ``output`` is a string, including
+    an empty string. That line is a one-line preview, not the full text.
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+    session_id = str(payload.get("session_id") or "(unknown)")
+    n = _shell_count(payload.get("n", 0))
+    n_ok = _shell_count(payload.get("n_ok", 0))
+    n_failed = _shell_count(payload.get("n_failed", 0))
+    n_unpaired = _shell_count(payload.get("n_unpaired", 0))
+    head = (
+        f"session {session_id}\n"
+        f"pytest calls={n} ok={n_ok} failed={n_failed} unpaired={n_unpaired}\n"
+    )
+    raw_calls = payload.get("calls")
+    calls = raw_calls if isinstance(raw_calls, list) else []
+    blocks: list[str] = []
+    for item in calls:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status", "")
+        if not isinstance(status, str):
+            status = ""
+        header = (
+            f"step={_shell_step(item.get('step'))} "
+            f"call_id={_shell_call_id(item.get('call_id'))} "
+            f"status={status}"
+        )
+        timeout = _shell_timeout(item.get("timeout"))
+        if timeout is not None:
+            header += f" timeout={timeout}"
+        lines = [header]
+        path = item.get("path")
+        if isinstance(path, str):
+            lines.extend(_pytest_text_lines("path", path))
+        else:
+            lines.append("  path: (none)")
+        keyword = item.get("keyword")
+        if isinstance(keyword, str):
+            lines.extend(_pytest_text_lines("keyword", keyword))
+        result = _pytest_result_line(item)
+        if result is not None:
+            lines.append(result)
         output = item.get("output")
         if isinstance(output, str):
             preview = _shell_output_preview(output)
