@@ -19,6 +19,7 @@ from dm_agent.present import (
     format_files,
     format_inspection,
     format_patch,
+    format_pytest,
     format_shell,
     format_stats,
     format_timing,
@@ -35,6 +36,7 @@ from dm_agent.session import (
     session_failures,
     session_files,
     session_patch,
+    session_pytest,
     session_shell,
     session_stats,
     session_timing,
@@ -185,6 +187,20 @@ def build_parser() -> argparse.ArgumentParser:
     shell.add_argument("session_id", help="Session id or a unique prefix.")
     shell.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
     shell.set_defaults(handler=cmd_shell)
+
+    pytest_help = (
+        "List every run_pytest call recorded in the log, including successes and failures. "
+        "Tools are not executed and the model is not called."
+    )
+    pytest_cmd = session_sub.add_parser(
+        "pytest",
+        parents=[common],
+        help=pytest_help,
+        description=pytest_help,
+    )
+    pytest_cmd.add_argument("session_id", help="Session id or a unique prefix.")
+    pytest_cmd.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
+    pytest_cmd.set_defaults(handler=cmd_pytest)
 
     compare = session_sub.add_parser(
         "compare",
@@ -395,6 +411,18 @@ def cmd_shell(args: argparse.Namespace) -> int:
         return 0
     print(f"file {path}")
     sys.stdout.write(format_shell(payload))
+    return 0
+
+
+def cmd_pytest(args: argparse.Namespace) -> int:
+    """Print run_pytest calls recorded in the log. Tools are not executed and the model is not called."""
+    path = _session_path(args)
+    payload = session_pytest(load_events(path), session_id=path.stem)
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(f"file {path}")
+    sys.stdout.write(format_pytest(payload))
     return 0
 
 

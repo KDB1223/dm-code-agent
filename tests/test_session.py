@@ -10,6 +10,7 @@ from dm_agent.present import (
     format_files,
     format_inspection,
     format_patch,
+    format_pytest,
     format_shell,
     format_stats,
     format_timing,
@@ -26,6 +27,7 @@ from dm_agent.session import (
     session_failures,
     session_files,
     session_patch,
+    session_pytest,
     session_shell,
     session_stats,
     session_timing,
@@ -3340,3 +3342,732 @@ def test_session_shell_empty_events_and_format() -> None:
     over_block = skipped.split("call_id=c-over", 1)[1].split("call_id=c-spaces", 1)[0]
     assert f"{'y' * 117}..." in over_block
     assert "y" * 118 not in over_block
+
+
+def _pytest_row(
+    step,
+    call_id,
+    path,
+    keyword,
+    timeout,
+    status,
+    pytest_status,
+    exit_code,
+    passed,
+    failed,
+    errors,
+    output,
+) -> dict:
+    return {
+        "step": step,
+        "call_id": call_id,
+        "path": path,
+        "keyword": keyword,
+        "timeout": timeout,
+        "status": status,
+        "pytest_status": pytest_status,
+        "exit_code": exit_code,
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "output": output,
+    }
+
+
+def test_session_pytest_lists_run_pytest_calls_in_log_order(tmp_path: Path, monkeypatch) -> None:
+    from dm_agent.tools.run_pytest import _format
+
+    monkeypatch.chdir(tmp_path)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("session_pytest must not run pytest")
+
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+
+    def boom_parse(*args, **kwargs):
+        raise AssertionError("session_pytest must not call parse_pytest_counts")
+
+    monkeypatch.setattr("dm_agent.tools.run_pytest.parse_pytest_counts", boom_parse)
+
+    passed = _format(status="passed", exit_code=0, counts=(1, 0, 0), output="你好\n1 passed")
+    timeout = _format(
+        status="timeout",
+        exit_code=None,
+        counts=(0, 0, 0),
+        output="Timed out after 5s and the process was killed",
+    )
+    missing = (
+        "status: error\n"
+        "exit_code: 1\n"
+        "passed: 0\n"
+        "failed: 0\n"
+        "errors: 0\n"
+        "pytest is not installed for this interpreter. "
+        'Install the dev extra: python -m pip install -e ".[dev]"'
+    )
+    numeric = _format(status="passed", exit_code=0, counts=(2, 0, 0), output="not a bool")
+    dropped_header = _format(
+        status="passed",
+        exit_code=0,
+        counts=(1, 0, 0),
+        output="FIRST-HEADER-SHOULD-DROP",
+    )
+    long_output = _format(status="passed", exit_code=0, counts=(3, 0, 0), output="x" * 130)
+    shared = _format(status="passed", exit_code=0, counts=(8, 0, 0), output="shared-out")
+    flaky = (
+        "status: flaky\n"
+        "exit_code: -2\n"
+        "passed: 0\n"
+        "failed: 0\n"
+        "errors: 4\n"
+    )
+    kept_then_dropped = _format(
+        status="failed",
+        exit_code=1,
+        counts=(0, 1, 0),
+        output="kept-then-dropped",
+    )
+    plus = (
+        "status: error\n"
+        "exit_code: +1\n"
+        "passed: 0\n"
+        "failed: 1\n"
+        "errors: 0\n"
+    )
+    badcode = (
+        "status: failed\n"
+        "exit_code: boom\n"
+        "passed: 4\n"
+        "failed: 5\n"
+        "errors: 6\n"
+        "--- output ---\n"
+        "hi"
+    )
+    mismatch = (
+        "status: failed\n"
+        "exit_code: 1\n"
+        "passed: 3 passed\n"
+        "failed: 1\n"
+        "errors: 0\n"
+        "--- output ---\n"
+        "3 passed, 1 failed, 2 errors\n"
+    )
+    refused = "Refused: timeout waiting for the workspace"
+    events = [
+        {"session_id": "sess-1", "step": 0, "kind": "session_start", "task": "audit"},
+        {"step": 19, "kind": "tool_result", "call_id": "c-early", "ok": True, "output": flaky},
+        _call(1, "run_pytest", "c-ok", {"path": "tests/test_math.py", "keyword": "add", "timeout": 30}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-ok", "ok": True, "output": passed},
+        _call(1, "read_file", "c-read", {"path": "a.py"}),
+        _ok(1, "c-read"),
+        _call(1, "run_shell", "c-shell", {"command": "echo SHOULD-NOT-LIST"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-shell", "ok": True, "output": passed},
+        _call(1, "lint_python", "c-lint", {"path": "lint.py"}),
+        _call(1, "edit_file", "c-edit", {"path": "a.py", "old": "a", "new": "b"}),
+        _call(1, "write_file", "c-write", {"path": "notes/out.txt", "content": "x"}),
+        _call(2, "run_pytest", "c-timeout", {"path": "tests", "timeout": 5}),
+        {"step": 2, "kind": "tool_result", "call_id": "c-timeout", "ok": False, "output": timeout},
+        _call(3, "run_pytest", "c-missing", {"path": "tests", "keyword": ""}),
+        {"step": 3, "kind": "tool_result", "call_id": "c-missing", "ok": False, "output": missing},
+        _call(4, "run_pytest", "c-refused", {"path": "../secret"}),
+        {"step": 4, "kind": "tool_result", "call_id": "c-refused", "ok": False, "output": refused},
+        _call(5, "run_pytest", "c-validate", {"path": 1, "keyword": False}),
+        {
+            "step": 5,
+            "kind": "tool_result",
+            "call_id": "c-validate",
+            "ok": False,
+            "output": "path must be a string",
+        },
+        _call(6, "run_pytest", "c-notfound", {"path": "missing.py"}),
+        {
+            "step": 6,
+            "kind": "tool_result",
+            "call_id": "c-notfound",
+            "ok": False,
+            "output": "Path not found: missing.py",
+        },
+        _call(7, "run_pytest", "c-bare", {"path": "tests"}),
+        {"step": 7, "kind": "tool_result", "call_id": "c-bare", "ok": False, "output": "failed"},
+        _call(8, "run_pytest", "c-body", {"path": "tests"}),
+        {"step": 8, "kind": "tool_result", "call_id": "c-body", "ok": True, "output": mismatch},
+        _call(9, "run_pytest", "c-num", {"path": "tests", "timeout": 1.5}),
+        {"step": 9, "kind": "tool_result", "call_id": "c-num", "ok": 1, "output": numeric},
+        _call(10, "run_pytest", "c-flip", {"path": "tests"}),
+        {"step": 10, "kind": "tool_result", "call_id": "c-flip", "ok": True, "output": dropped_header},
+        {
+            "step": 10,
+            "kind": "tool_result",
+            "call_id": "c-flip",
+            "ok": False,
+            "output": "second failed",
+        },
+        {"step": 11, "kind": "tool_call", "tool": "run_pytest", "arguments": {"path": "tests/pwd"}},
+        _call(11, "run_pytest", "", {"path": "tests/ls"}),
+        {"step": 11, "kind": "tool_result", "call_id": "", "ok": True, "output": "ignored-empty-id"},
+        {
+            "step": 12,
+            "kind": "tool_call",
+            "tool": "run_pytest",
+            "call_id": 7,
+            "arguments": {"path": "tests/true"},
+        },
+        {
+            "step": True,
+            "kind": "tool_call",
+            "tool": "run_pytest",
+            "call_id": "c-list",
+            "arguments": ["tests"],
+        },
+        _call(13, "run_pytest", "c-empty", {"path": "", "timeout": True}),
+        {"step": 13, "kind": "tool_result", "call_id": "c-empty", "ok": True, "output": ""},
+        _call(14, "run_pytest", "c-space", {"path": "  ", "keyword": "  ", "timeout": 0}),
+        {"step": 14, "kind": "tool_result", "call_id": "c-space", "ok": True, "output": "ok"},
+        _call(15, "run_pytest", "c-bad", {"path": ["tests"], "keyword": 1, "timeout": "30"}),
+        {"step": 15, "kind": "tool_result", "call_id": "c-bad", "ok": False, "output": ["nope"]},
+        {"step": 16, "kind": "tool_call", "tool": "run_pytest", "call_id": "c-no-args"},
+        {"step": 16, "kind": "tool_result", "call_id": "c-no-args", "ok": False},
+        _call(17, "run_pytest", "c-long", {"path": "a\nb", "keyword": "k", "timeout": False}),
+        {"step": 17, "kind": "tool_result", "call_id": "c-long", "ok": True, "output": long_output},
+        {
+            "step": 17,
+            "kind": "tool_call",
+            "tool": "run_pytest ",
+            "call_id": "c-space-name",
+            "arguments": {"path": "ignored-space"},
+        },
+        {
+            "step": 17,
+            "kind": "tool_call",
+            "tool": "Run_Pytest",
+            "call_id": "c-case",
+            "arguments": {"path": "ignored-case"},
+        },
+        {
+            "step": 17,
+            "kind": "tool_call",
+            "tool": None,
+            "call_id": "c-none-tool",
+            "arguments": {"path": "ignored-none"},
+        },
+        {
+            "step": 17,
+            "kind": "tool_result",
+            "tool": "run_pytest",
+            "call_id": "c-ghost",
+            "ok": False,
+            "output": (
+                "status: ghosted\n"
+                "exit_code: 9\n"
+                "passed: 1\n"
+                "failed: 1\n"
+                "errors: 1\n"
+            ),
+        },
+        {"step": 17, "kind": "error", "content": "boom"},
+        {"step": 17, "kind": "final", "content": "done"},
+        {"step": 17, "kind": "thought", "content": "nope"},
+        _call(18, "run_pytest", "c-shared", {"path": "tests/first.py"}),
+        _call(18, "run_pytest", "c-shared", {"path": "tests/second.py", "keyword": "second"}),
+        {"step": 18, "kind": "tool_result", "call_id": "c-shared", "ok": True, "output": shared},
+        _call(19, "run_pytest", "c-early", {"path": "tests/early.py"}),
+        _call(20, "run_pytest", "c-drop", {"path": "tests/drop.py"}),
+        {
+            "step": 20,
+            "kind": "tool_result",
+            "call_id": "c-drop",
+            "ok": False,
+            "output": kept_then_dropped,
+        },
+        {"step": 20, "kind": "tool_result", "call_id": "c-drop", "ok": True, "output": 5},
+        _call(21, "run_pytest", " ", {"path": "tests/space"}),
+        {"step": 21, "kind": "tool_result", "call_id": " ", "ok": False, "output": "id kept"},
+        _call(22, "run_pytest", "c-nl", {"path": "\n"}),
+        _call(0, "run_pytest", "c-zero", {"path": "."}),
+        {"step": 0, "kind": "tool_result", "call_id": "c-zero", "ok": True, "output": "zero"},
+        _call(-1, "run_pytest", "c-neg", {"path": "test_neg.py", "timeout": -3.5}),
+        {"step": -1, "kind": "tool_result", "call_id": "c-neg", "ok": True, "output": "neg"},
+        _call(23, "run_pytest", "c-omit", {"timeout": 30}),
+        {"step": 23, "kind": "tool_result", "call_id": "c-omit", "ok": True, "output": "ran"},
+        _call(24, "run_pytest", "c-plus", {"path": "tests/plus.py"}),
+        {"step": 24, "kind": "tool_result", "call_id": "c-plus", "ok": False, "output": plus},
+        _call(25, "run_pytest", "c-badcode", {"path": "tests/bad.py"}),
+        {"step": 25, "kind": "tool_result", "call_id": "c-badcode", "ok": True, "output": badcode},
+    ]
+    none = (None, None, None, None, None)
+    expected_calls = [
+        _pytest_row(1, "c-ok", "tests/test_math.py", "add", 30, "ok", "passed", 0, 1, 0, 0, passed),
+        _pytest_row(2, "c-timeout", "tests", None, 5, "failed", "timeout", None, 0, 0, 0, timeout),
+        _pytest_row(3, "c-missing", "tests", "", None, "failed", "error", 1, 0, 0, 0, missing),
+        _pytest_row(4, "c-refused", "../secret", None, None, "failed", *none, refused),
+        _pytest_row(5, "c-validate", None, None, None, "failed", *none, "path must be a string"),
+        _pytest_row(6, "c-notfound", "missing.py", None, None, "failed", *none, "Path not found: missing.py"),
+        _pytest_row(7, "c-bare", "tests", None, None, "failed", *none, "failed"),
+        _pytest_row(8, "c-body", "tests", None, None, "ok", *none, mismatch),
+        _pytest_row(9, "c-num", "tests", None, 1.5, "failed", "passed", 0, 2, 0, 0, numeric),
+        _pytest_row(10, "c-flip", "tests", None, None, "failed", *none, "second failed"),
+        _pytest_row(11, None, "tests/pwd", None, None, "unpaired", *none, None),
+        _pytest_row(11, None, "tests/ls", None, None, "unpaired", *none, None),
+        _pytest_row(12, None, "tests/true", None, None, "unpaired", *none, None),
+        _pytest_row(None, "c-list", None, None, None, "unpaired", *none, None),
+        _pytest_row(13, "c-empty", "", None, None, "ok", *none, ""),
+        _pytest_row(14, "c-space", "  ", "  ", 0, "ok", *none, "ok"),
+        _pytest_row(15, "c-bad", None, None, None, "failed", *none, None),
+        _pytest_row(16, "c-no-args", None, None, None, "failed", *none, None),
+        _pytest_row(17, "c-long", "a\nb", "k", None, "ok", "passed", 0, 3, 0, 0, long_output),
+        _pytest_row(18, "c-shared", "tests/first.py", None, None, "ok", "passed", 0, 8, 0, 0, shared),
+        _pytest_row(18, "c-shared", "tests/second.py", "second", None, "ok", "passed", 0, 8, 0, 0, shared),
+        _pytest_row(19, "c-early", "tests/early.py", None, None, "ok", "flaky", -2, 0, 0, 4, flaky),
+        _pytest_row(20, "c-drop", "tests/drop.py", None, None, "ok", *none, None),
+        _pytest_row(21, " ", "tests/space", None, None, "failed", *none, "id kept"),
+        _pytest_row(22, "c-nl", "\n", None, None, "unpaired", *none, None),
+        _pytest_row(0, "c-zero", ".", None, None, "ok", *none, "zero"),
+        _pytest_row(-1, "c-neg", "test_neg.py", None, -3.5, "ok", *none, "neg"),
+        _pytest_row(23, "c-omit", None, None, 30, "ok", *none, "ran"),
+        _pytest_row(24, "c-plus", "tests/plus.py", None, None, "failed", "error", None, 0, 1, 0, plus),
+        _pytest_row(25, "c-badcode", "tests/bad.py", None, None, "ok", "failed", None, 4, 5, 6, badcode),
+    ]
+    payload = session_pytest(events)
+    assert list(payload) == ["session_id", "n", "n_ok", "n_failed", "n_unpaired", "calls"]
+    assert payload == {
+        "session_id": "sess-1",
+        "n": 30,
+        "n_ok": 13,
+        "n_failed": 12,
+        "n_unpaired": 5,
+        "calls": expected_calls,
+    }
+    assert payload["n_ok"] + payload["n_failed"] + payload["n_unpaired"] == payload["n"]
+    keys = [
+        "step",
+        "call_id",
+        "path",
+        "keyword",
+        "timeout",
+        "status",
+        "pytest_status",
+        "exit_code",
+        "passed",
+        "failed",
+        "errors",
+        "output",
+    ]
+    for call in payload["calls"]:
+        assert list(call) == keys
+        assert call["status"] in {"ok", "failed", "unpaired"}
+    paths = [call["path"] for call in payload["calls"]]
+    assert paths[0] == "tests/test_math.py"
+    assert "" in paths
+    assert "  " in paths
+    assert "a\nb" in paths
+    assert "." in paths
+    assert paths[27] is None
+    assert "ignored-space" not in paths
+    assert "ignored-case" not in paths
+    assert "ignored-none" not in paths
+    assert "lint.py" not in paths
+    assert "notes/out.txt" not in paths
+    assert "a.py" not in paths
+    outputs = [call["output"] for call in payload["calls"]]
+    assert "FIRST-HEADER-SHOULD-DROP" not in outputs
+    assert "kept-then-dropped" not in "".join(item or "" for item in outputs)
+    assert "ignored-empty-id" not in outputs
+    assert "ghosted" not in "".join(item or "" for item in outputs)
+    assert passed in outputs
+    body = payload["calls"][7]
+    assert body["status"] == "ok"
+    assert body["pytest_status"] is None
+    assert body["passed"] is None
+    assert body["failed"] is None
+    assert body["errors"] is None
+    assert "3 passed, 1 failed, 2 errors" in body["output"]
+    bare = payload["calls"][6]
+    assert bare["output"] == "failed"
+    assert bare["pytest_status"] is None
+    assert bare["passed"] is None
+    validate = payload["calls"][4]
+    assert validate["output"] == "path must be a string"
+    assert validate["passed"] is None
+    assert validate["failed"] is None
+    assert validate["errors"] is None
+    timed = payload["calls"][1]
+    assert timed["status"] == "failed"
+    assert timed["pytest_status"] == "timeout"
+    assert timed["exit_code"] is None
+    assert timed["passed"] == 0
+    assert timed["failed"] == 0
+    assert timed["errors"] == 0
+    assert payload["calls"][2]["pytest_status"] == "error"
+    assert "--- output ---" not in payload["calls"][2]["output"]
+    assert payload["calls"][3]["status"] == "failed"
+    assert payload["calls"][3]["pytest_status"] is None
+    assert payload["calls"][8]["status"] == "failed"
+    assert payload["calls"][22]["output"] is None
+    assert payload["calls"][22]["pytest_status"] is None
+    assert payload["calls"][14]["path"] == ""
+    assert payload["calls"][14]["output"] == ""
+    assert payload["calls"][15]["path"] == "  "
+    assert payload["calls"][15]["keyword"] == "  "
+    assert payload["calls"][23]["call_id"] == " "
+    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "a.py").exists()
+    assert not (tmp_path / "lint.py").exists()
+    assert not (tmp_path / "notes").exists()
+    assert not (tmp_path / ".pytest_cache").exists()
+
+    text = format_pytest(payload)
+    parts = text.split("\n\n")
+    assert parts[-1].endswith("\n")
+    parts[-1] = parts[-1][:-1]
+    long_preview = (
+        "status: passed exit_code: 0 passed: 3 failed: 0 errors: 0 --- output --- " + ("x" * 44) + "..."
+    )
+    assert parts == [
+        "session sess-1\npytest calls=30 ok=13 failed=12 unpaired=5",
+        (
+            "step=1 call_id=c-ok status=ok timeout=30\n"
+            "  path: tests/test_math.py\n"
+            "  keyword: add\n"
+            "  result: passed exit_code=0 passed=1 failed=0 errors=0\n"
+            "  output: status: passed exit_code: 0 passed: 1 failed: 0 errors: 0 "
+            "--- output --- 你好 1 passed"
+        ),
+        (
+            "step=2 call_id=c-timeout status=failed timeout=5\n"
+            "  path: tests\n"
+            "  result: timeout exit_code=? passed=0 failed=0 errors=0\n"
+            "  output: status: timeout exit_code:  passed: 0 failed: 0 errors: 0 "
+            "--- output --- Timed out after 5s and the process was killed"
+        ),
+        (
+            "step=3 call_id=c-missing status=failed\n"
+            "  path: tests\n"
+            "  keyword: \n"
+            "  result: error exit_code=1 passed=0 failed=0 errors=0\n"
+            "  output: status: error exit_code: 1 passed: 0 failed: 0 errors: 0 "
+            "pytest is not installed for this interpreter. Install the de..."
+        ),
+        (
+            "step=4 call_id=c-refused status=failed\n"
+            "  path: ../secret\n"
+            "  output: Refused: timeout waiting for the workspace"
+        ),
+        (
+            "step=5 call_id=c-validate status=failed\n"
+            "  path: (none)\n"
+            "  output: path must be a string"
+        ),
+        (
+            "step=6 call_id=c-notfound status=failed\n"
+            "  path: missing.py\n"
+            "  output: Path not found: missing.py"
+        ),
+        "step=7 call_id=c-bare status=failed\n  path: tests\n  output: failed",
+        (
+            "step=8 call_id=c-body status=ok\n"
+            "  path: tests\n"
+            "  output: status: failed exit_code: 1 passed: 3 passed failed: 1 errors: 0 "
+            "--- output --- 3 passed, 1 failed, 2 errors"
+        ),
+        (
+            "step=9 call_id=c-num status=failed timeout=1.5\n"
+            "  path: tests\n"
+            "  result: passed exit_code=0 passed=2 failed=0 errors=0\n"
+            "  output: status: passed exit_code: 0 passed: 2 failed: 0 errors: 0 "
+            "--- output --- not a bool"
+        ),
+        "step=10 call_id=c-flip status=failed\n  path: tests\n  output: second failed",
+        "step=11 call_id=(none) status=unpaired\n  path: tests/pwd",
+        "step=11 call_id=(none) status=unpaired\n  path: tests/ls",
+        "step=12 call_id=(none) status=unpaired\n  path: tests/true",
+        "step=? call_id=c-list status=unpaired\n  path: (none)",
+        "step=13 call_id=c-empty status=ok\n  path: \n  output:",
+        "step=14 call_id=c-space status=ok timeout=0\n  path:   \n  keyword:   \n  output: ok",
+        "step=15 call_id=c-bad status=failed\n  path: (none)",
+        "step=16 call_id=c-no-args status=failed\n  path: (none)",
+        (
+            "step=17 call_id=c-long status=ok\n"
+            "  path:\n"
+            "    a\n"
+            "    b\n"
+            "  keyword: k\n"
+            "  result: passed exit_code=0 passed=3 failed=0 errors=0\n"
+            f"  output: {long_preview}"
+        ),
+        (
+            "step=18 call_id=c-shared status=ok\n"
+            "  path: tests/first.py\n"
+            "  result: passed exit_code=0 passed=8 failed=0 errors=0\n"
+            "  output: status: passed exit_code: 0 passed: 8 failed: 0 errors: 0 "
+            "--- output --- shared-out"
+        ),
+        (
+            "step=18 call_id=c-shared status=ok\n"
+            "  path: tests/second.py\n"
+            "  keyword: second\n"
+            "  result: passed exit_code=0 passed=8 failed=0 errors=0\n"
+            "  output: status: passed exit_code: 0 passed: 8 failed: 0 errors: 0 "
+            "--- output --- shared-out"
+        ),
+        (
+            "step=19 call_id=c-early status=ok\n"
+            "  path: tests/early.py\n"
+            "  result: flaky exit_code=-2 passed=0 failed=0 errors=4\n"
+            "  output: status: flaky exit_code: -2 passed: 0 failed: 0 errors: 4"
+        ),
+        "step=20 call_id=c-drop status=ok\n  path: tests/drop.py",
+        "step=21 call_id=  status=failed\n  path: tests/space\n  output: id kept",
+        "step=22 call_id=c-nl status=unpaired\n  path:\n    \n    ",
+        "step=0 call_id=c-zero status=ok\n  path: .\n  output: zero",
+        "step=-1 call_id=c-neg status=ok timeout=-3.5\n  path: test_neg.py\n  output: neg",
+        "step=23 call_id=c-omit status=ok timeout=30\n  path: (none)\n  output: ran",
+        (
+            "step=24 call_id=c-plus status=failed\n"
+            "  path: tests/plus.py\n"
+            "  result: error exit_code=? passed=0 failed=1 errors=0\n"
+            "  output: status: error exit_code: +1 passed: 0 failed: 1 errors: 0"
+        ),
+        (
+            "step=25 call_id=c-badcode status=ok\n"
+            "  path: tests/bad.py\n"
+            "  result: failed exit_code=? passed=4 failed=5 errors=6\n"
+            "  output: status: failed exit_code: boom passed: 4 failed: 5 errors: 6 "
+            "--- output --- hi"
+        ),
+    ]
+    assert long_output not in text
+    assert missing not in text
+    assert "FIRST-HEADER-SHOULD-DROP" not in text
+    assert "SHOULD-NOT-LIST" not in text
+    assert "ghosted" not in text
+    assert "你好" in text
+    assert "result:" not in parts[8]
+    assert not text.endswith("\n\n")
+    long_block = text.split("call_id=c-long", 1)[1].split("call_id=c-shared", 1)[0]
+    assert ("x" * 44) + "..." in long_block
+    assert "x" * 45 not in long_block
+
+
+def test_session_pytest_empty_events_and_format() -> None:
+    assert session_pytest([]) == {
+        "session_id": "",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_pytest(session_pytest([])) == (
+        "session (unknown)\npytest calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_pytest({"session_id": "s", "calls": []}) == (
+        "session s\npytest calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_pytest({"session_id": "s", "calls": None}) == (
+        "session s\npytest calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_pytest({}) == "session (unknown)\npytest calls=0 ok=0 failed=0 unpaired=0\n"
+    fallback = session_pytest(
+        [{"kind": "final", "step": 1, "content": "done"}],
+        session_id="from-stem",
+    )
+    assert fallback == {
+        "session_id": "from-stem",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_pytest(fallback) == (
+        "session from-stem\npytest calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    logged = session_pytest(
+        [
+            {
+                "session_id": "",
+                "kind": "tool_call",
+                "tool": "run_pytest",
+                "call_id": "c",
+                "arguments": {"path": "tests"},
+            },
+            {"session_id": "later", "kind": "final", "step": 2, "content": "done"},
+        ],
+        session_id="from-stem",
+    )
+    assert logged["session_id"] == "later"
+    assert logged["n"] == 1
+    assert logged["n_unpaired"] == 1
+    assert logged["calls"] == [
+        {
+            "step": None,
+            "call_id": "c",
+            "path": "tests",
+            "keyword": None,
+            "timeout": None,
+            "status": "unpaired",
+            "pytest_status": None,
+            "exit_code": None,
+            "passed": None,
+            "failed": None,
+            "errors": None,
+            "output": None,
+        }
+    ]
+    exact = "y" * 120
+    over = "y" * 121
+    spaced = "   \n  "
+    skipped = format_pytest(
+        {
+            "session_id": "s",
+            "n": True,
+            "n_ok": "1",
+            "n_failed": None,
+            "n_unpaired": 1.5,
+            "calls": [
+                None,
+                "run_pytest",
+                {
+                    "step": None,
+                    "call_id": None,
+                    "path": None,
+                    "keyword": None,
+                    "timeout": True,
+                    "status": None,
+                    "pytest_status": None,
+                    "exit_code": None,
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": 0,
+                    "output": None,
+                },
+                {
+                    "step": 1,
+                    "call_id": "",
+                    "path": "tests/a.py",
+                    "keyword": None,
+                    "timeout": 2,
+                    "status": "ok",
+                    "pytest_status": None,
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": 0,
+                    "output": "hi\nthere",
+                },
+                {
+                    "step": 2,
+                    "call_id": "c-empty-out",
+                    "path": "",
+                    "keyword": "",
+                    "timeout": False,
+                    "status": "ok",
+                    "pytest_status": "passed",
+                    "exit_code": None,
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": 0,
+                    "output": "",
+                },
+                {
+                    "step": 3,
+                    "call_id": "c-exact",
+                    "path": "tests/exact.py",
+                    "keyword": "add",
+                    "timeout": 30.0,
+                    "status": "failed",
+                    "pytest_status": "failed",
+                    "exit_code": 1,
+                    "passed": 1,
+                    "failed": 2,
+                    "errors": 3,
+                    "output": exact + "\n",
+                },
+                {
+                    "step": 4,
+                    "call_id": "c-over",
+                    "path": "a\n\nb",
+                    "keyword": None,
+                    "timeout": "30",
+                    "status": "failed",
+                    "pytest_status": "timeout",
+                    "exit_code": True,
+                    "passed": True,
+                    "failed": 1,
+                    "errors": "0",
+                    "output": over,
+                },
+                {
+                    "step": 5,
+                    "call_id": "c-spaces",
+                    "path": "  tests  ",
+                    "keyword": "  k  ",
+                    "status": "ok",
+                    "pytest_status": "",
+                    "exit_code": -1,
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": 0,
+                    "output": spaced,
+                },
+                {
+                    "step": 6,
+                    "call_id": "c-key",
+                    "path": "p",
+                    "keyword": "a\nb",
+                    "status": "ok",
+                    "pytest_status": 3,
+                    "passed": 1,
+                    "output": 5,
+                },
+            ],
+        }
+    )
+    assert skipped == (
+        "session s\n"
+        "pytest calls=0 ok=0 failed=0 unpaired=0\n"
+        "\n"
+        "step=? call_id=(none) status=\n"
+        "  path: (none)\n"
+        "\n"
+        "step=1 call_id=(none) status=ok timeout=2\n"
+        "  path: tests/a.py\n"
+        "  output: hi there\n"
+        "\n"
+        "step=2 call_id=c-empty-out status=ok\n"
+        "  path: \n"
+        "  keyword: \n"
+        "  result: passed exit_code=? passed=0 failed=0 errors=0\n"
+        "  output:\n"
+        "\n"
+        "step=3 call_id=c-exact status=failed timeout=30.0\n"
+        "  path: tests/exact.py\n"
+        "  keyword: add\n"
+        "  result: failed exit_code=1 passed=1 failed=2 errors=3\n"
+        f"  output: {exact}\n"
+        "\n"
+        "step=4 call_id=c-over status=failed\n"
+        "  path:\n"
+        "    a\n"
+        "    \n"
+        "    b\n"
+        "  result: timeout exit_code=? failed=1\n"
+        f"  output: {'y' * 117}...\n"
+        "\n"
+        "step=5 call_id=c-spaces status=ok\n"
+        "  path:   tests  \n"
+        "  keyword:   k  \n"
+        "  result:  exit_code=-1 passed=0 failed=0 errors=0\n"
+        "  output:       \n"
+        "\n"
+        "step=6 call_id=c-key status=ok\n"
+        "  path: p\n"
+        "  keyword:\n"
+        "    a\n"
+        "    b\n"
+    )
+    over_block = skipped.split("call_id=c-over", 1)[1].split("call_id=c-spaces", 1)[0]
+    assert f"{'y' * 117}..." in over_block
+    assert "y" * 118 not in over_block
+    assert "result:" not in skipped.split("call_id=(none) status=ok", 1)[1].split("call_id=c-empty-out", 1)[0]
+    assert "passed=0" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
