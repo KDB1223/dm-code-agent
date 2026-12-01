@@ -20,6 +20,7 @@ from dm_agent.present import (
     format_inspection,
     format_patch,
     format_pytest,
+    format_search,
     format_shell,
     format_stats,
     format_timing,
@@ -37,6 +38,7 @@ from dm_agent.session import (
     session_files,
     session_patch,
     session_pytest,
+    session_search,
     session_shell,
     session_stats,
     session_timing,
@@ -201,6 +203,20 @@ def build_parser() -> argparse.ArgumentParser:
     pytest_cmd.add_argument("session_id", help="Session id or a unique prefix.")
     pytest_cmd.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
     pytest_cmd.set_defaults(handler=cmd_pytest)
+
+    search_help = (
+        "List every search call recorded in the log, including successes, refusals, and failures. "
+        "Only reads the JSONL. Does not run the search tool or call a model."
+    )
+    search_cmd = session_sub.add_parser(
+        "search",
+        parents=[common],
+        help=search_help,
+        description=search_help,
+    )
+    search_cmd.add_argument("session_id", help="Session id or a unique prefix.")
+    search_cmd.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
+    search_cmd.set_defaults(handler=cmd_search)
 
     compare = session_sub.add_parser(
         "compare",
@@ -423,6 +439,18 @@ def cmd_pytest(args: argparse.Namespace) -> int:
         return 0
     print(f"file {path}")
     sys.stdout.write(format_pytest(payload))
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    """Print search calls recorded in the log. The search tool is not run and the model is not called."""
+    path = _session_path(args)
+    payload = session_search(load_events(path), session_id=path.stem)
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(f"file {path}")
+    sys.stdout.write(format_search(payload))
     return 0
 
 

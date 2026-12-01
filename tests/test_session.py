@@ -11,6 +11,7 @@ from dm_agent.present import (
     format_inspection,
     format_patch,
     format_pytest,
+    format_search,
     format_shell,
     format_stats,
     format_timing,
@@ -28,6 +29,7 @@ from dm_agent.session import (
     session_files,
     session_patch,
     session_pytest,
+    session_search,
     session_shell,
     session_stats,
     session_timing,
@@ -4071,3 +4073,803 @@ def test_session_pytest_empty_events_and_format() -> None:
     assert "y" * 118 not in over_block
     assert "result:" not in skipped.split("call_id=(none) status=ok", 1)[1].split("call_id=c-empty-out", 1)[0]
     assert "passed=0" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+
+
+def _search_row(
+    step,
+    call_id,
+    pattern,
+    path,
+    glob_value,
+    literal,
+    max_results,
+    status,
+    match_count,
+    files_searched,
+    truncated,
+    output,
+) -> dict:
+    return {
+        "step": step,
+        "call_id": call_id,
+        "pattern": pattern,
+        "path": path,
+        "glob": glob_value,
+        "literal": literal,
+        "max_results": max_results,
+        "status": status,
+        "match_count": match_count,
+        "files_searched": files_searched,
+        "truncated": truncated,
+        "output": output,
+    }
+
+
+def test_session_search_lists_search_calls_in_log_order(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import re
+
+    import dm_agent.tools.search as search_mod
+
+    monkeypatch.chdir(tmp_path)
+    real_compile = re.compile
+    real_walk = os.walk
+
+    def boom(*args, **kwargs):
+        raise AssertionError("session_search must not run search")
+
+    monkeypatch.setattr(search_mod, "search", boom)
+    monkeypatch.setattr(os, "walk", boom)
+    monkeypatch.setattr(re, "compile", boom)
+
+    matches = "3 match(es)\nsrc/a.py:1: 你好\nsrc/b.py:2: beta"
+    truncated = "3 match(es) (stopped at max_results=50)\nsrc/a.py:1: hit"
+    no_paren = "No matches for 'foo(bar)' (2 files searched)"
+    no_nested = "No matches for 'a (9 files searched)' (0 files searched)"
+    buried = "note\n3 match(es)\nsrc/a.py:1: buried"
+    body = "2 match(es)\nsrc/a.py:1: one\nsrc/a.py:2: two"
+    numeric = "2 match(es)\nnot a bool"
+    dropped_header = "1 match(es)\nFIRST-HEADER-SHOULD-DROP"
+    long_output = "4 match(es)\n" + ("x" * 130)
+    shared = "8 match(es)\nshared-out"
+    early = "No matches for 'early' (5 files searched)"
+    kept_then_dropped = "1 match(es)\nkept-then-dropped"
+    double_nl = "No matches for 'x' (4 files searched)\n\n"
+    trail = "No matches for 'trail' (3 files searched)\n"
+    extra = "No matches for 'x' (1 files searched)\nextra"
+    loose = "3 match(es) extra"
+    stopped_zero = "0 match(es) (stopped at max_results=1)"
+    uni = "1 match(es)\n你好.py:1: 你好"
+    plain = "1 match(es)"
+    stopped_other = "1 match(es) (stopped at max_results=200)"
+    required = "pattern is required"
+    not_found = "Path not found: missing.py"
+    bad_pat = "Bad pattern: nothing to repeat at position 0"
+    refused = "Refused: path is outside the workspace"
+    none = (None, None, None)
+    events = [
+        {"session_id": "sess-1", "step": 0, "kind": "session_start", "task": "audit"},
+        {"step": 22, "kind": "tool_result", "call_id": "c-early", "ok": True, "output": early},
+        _call(
+            1,
+            "search",
+            "c-ok",
+            {"pattern": "你好", "path": "src", "glob": "*.py", "literal": False, "max_results": 50},
+        ),
+        {"step": 1, "kind": "tool_result", "call_id": "c-ok", "ok": True, "output": matches},
+        _call(1, "read_file", "c-read", {"path": "a.py"}),
+        _ok(1, "c-read"),
+        _call(1, "run_shell", "c-shell", {"command": "echo SHOULD-NOT-LIST"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-shell", "ok": True, "output": matches},
+        _call(1, "run_pytest", "c-py", {"path": "tests"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-py", "ok": True, "output": no_paren},
+        _call(1, "lint_python", "c-lint", {"path": "lint.py"}),
+        _call(1, "edit_file", "c-edit", {"path": "a.py", "old": "a", "new": "b"}),
+        _call(1, "write_file", "c-write", {"path": "notes/out.txt", "content": "x"}),
+        _call(2, "search", "c-trunc", {"pattern": "hit"}),
+        {"step": 2, "kind": "tool_result", "call_id": "c-trunc", "ok": True, "output": truncated},
+        _call(
+            3,
+            "search",
+            "c-paren",
+            {"pattern": "foo(bar)", "path": ".", "glob": "", "literal": True, "max_results": 10},
+        ),
+        {"step": 3, "kind": "tool_result", "call_id": "c-paren", "ok": True, "output": no_paren},
+        _call(
+            4,
+            "search",
+            "c-nested",
+            {
+                "pattern": "a (9 files searched)",
+                "path": "  ",
+                "glob": "  ",
+                "literal": False,
+                "max_results": 0,
+            },
+        ),
+        {"step": 4, "kind": "tool_result", "call_id": "c-nested", "ok": True, "output": no_nested},
+        _call(5, "search", "c-required", {"pattern": ""}),
+        {"step": 5, "kind": "tool_result", "call_id": "c-required", "ok": False, "output": required},
+        _call(6, "search", "c-notfound", {"pattern": "x", "path": "missing.py"}),
+        {"step": 6, "kind": "tool_result", "call_id": "c-notfound", "ok": False, "output": not_found},
+        _call(7, "search", "c-badpat", {"pattern": "("}),
+        {"step": 7, "kind": "tool_result", "call_id": "c-badpat", "ok": False, "output": bad_pat},
+        _call(8, "search", "c-refused", {"pattern": "secret", "path": "../secret"}),
+        {"step": 8, "kind": "tool_result", "call_id": "c-refused", "ok": False, "output": refused},
+        _call(9, "search", "c-buried", {"pattern": "buried"}),
+        {"step": 9, "kind": "tool_result", "call_id": "c-buried", "ok": True, "output": buried},
+        _call(10, "search", "c-body", {"pattern": "one"}),
+        {"step": 10, "kind": "tool_result", "call_id": "c-body", "ok": True, "output": body},
+        _call(11, "search", "c-num", {"pattern": "num", "max_results": 1}),
+        {"step": 11, "kind": "tool_result", "call_id": "c-num", "ok": 1, "output": numeric},
+        _call(12, "search", "c-flip", {"pattern": "flip"}),
+        {"step": 12, "kind": "tool_result", "call_id": "c-flip", "ok": True, "output": dropped_header},
+        {"step": 12, "kind": "tool_result", "call_id": "c-flip", "ok": False, "output": "second failed"},
+        {"step": 11, "kind": "tool_call", "tool": "search", "arguments": {"pattern": "pwd"}},
+        _call(11, "search", "", {"pattern": "ls"}),
+        {"step": 11, "kind": "tool_result", "call_id": "", "ok": True, "output": "ignored-empty-id"},
+        {
+            "step": 12,
+            "kind": "tool_call",
+            "tool": "search",
+            "call_id": 7,
+            "arguments": {"pattern": "true"},
+        },
+        {"step": 12, "kind": "tool_result", "call_id": 7, "ok": True, "output": "3 match(es)"},
+        {
+            "step": True,
+            "kind": "tool_call",
+            "tool": "search",
+            "call_id": "c-list",
+            "arguments": ["tests"],
+        },
+        _call(
+            13,
+            "search",
+            "c-empty",
+            {"pattern": "", "path": "", "glob": "", "literal": False, "max_results": 0},
+        ),
+        {"step": 13, "kind": "tool_result", "call_id": "c-empty", "ok": True, "output": ""},
+        _call(
+            14,
+            "search",
+            "c-space",
+            {"pattern": "  ", "path": "  ", "glob": "  ", "literal": True, "max_results": 201},
+        ),
+        {"step": 14, "kind": "tool_result", "call_id": "c-space", "ok": True, "output": "ok"},
+        _call(
+            15,
+            "search",
+            "c-bad",
+            {"pattern": 12, "path": ["src"], "glob": 1, "literal": "true", "max_results": 1.5},
+        ),
+        {"step": 15, "kind": "tool_result", "call_id": "c-bad", "ok": False, "output": ["nope"]},
+        _call(16, "search", "c-float", {"pattern": "f", "literal": 1, "max_results": 1.5}),
+        {"step": 16, "kind": "tool_result", "call_id": "c-float", "ok": True, "output": plain},
+        _call(17, "search", "c-strmax", {"pattern": "s", "literal": "true", "max_results": "50"}),
+        {"step": 17, "kind": "tool_result", "call_id": "c-strmax", "ok": False, "output": required},
+        _call(18, "search", "c-boolmax", {"pattern": "b", "literal": False, "max_results": True}),
+        {"step": 18, "kind": "tool_result", "call_id": "c-boolmax", "ok": True, "output": stopped_other},
+        {"step": 19, "kind": "tool_call", "tool": "search", "call_id": "c-no-args"},
+        {"step": 19, "kind": "tool_result", "call_id": "c-no-args", "ok": False},
+        _call(
+            20,
+            "search",
+            "c-long",
+            {
+                "pattern": "a\nb",
+                "path": "p\nq",
+                "glob": "*.py\n*.md",
+                "literal": True,
+                "max_results": 40,
+            },
+        ),
+        {"step": 20, "kind": "tool_result", "call_id": "c-long", "ok": True, "output": long_output},
+        {
+            "step": 20,
+            "kind": "tool_call",
+            "tool": "search ",
+            "call_id": "c-space-name",
+            "arguments": {"pattern": "ignored-space"},
+        },
+        {"step": 20, "kind": "tool_result", "call_id": "c-space-name", "ok": True, "output": "9 match(es)"},
+        {
+            "step": 20,
+            "kind": "tool_call",
+            "tool": "Search",
+            "call_id": "c-case",
+            "arguments": {"pattern": "ignored-case"},
+        },
+        {
+            "step": 20,
+            "kind": "tool_call",
+            "tool": None,
+            "call_id": "c-none-tool",
+            "arguments": {"pattern": "ignored-none"},
+        },
+        {
+            "step": 20,
+            "kind": "tool_result",
+            "tool": "search",
+            "call_id": "c-ghost",
+            "ok": False,
+            "output": "3 match(es)\nghosted",
+        },
+        {"step": 20, "kind": "error", "content": "boom"},
+        {"step": 20, "kind": "final", "content": "done"},
+        {"step": 20, "kind": "thought", "content": "nope"},
+        _call(21, "search", "c-shared", {"pattern": "first", "path": "src/first.py"}),
+        _call(21, "search", "c-shared", {"pattern": "second", "glob": "*.py"}),
+        {"step": 21, "kind": "tool_result", "call_id": "c-shared", "ok": True, "output": shared},
+        _call(22, "search", "c-early", {"pattern": "early"}),
+        _call(23, "search", "c-drop", {"pattern": "drop"}),
+        {"step": 23, "kind": "tool_result", "call_id": "c-drop", "ok": False, "output": kept_then_dropped},
+        {"step": 23, "kind": "tool_result", "call_id": "c-drop", "ok": True, "output": 5},
+        _call(24, "search", " ", {"pattern": "space"}),
+        {"step": 24, "kind": "tool_result", "call_id": " ", "ok": False, "output": "id kept"},
+        _call(25, "search", "c-nl", {"pattern": "\n", "path": "\n", "glob": "\n"}),
+        _call(0, "search", "c-zero", {"pattern": "zero", "path": "."}),
+        {"step": 0, "kind": "tool_result", "call_id": "c-zero", "ok": True, "output": "zero"},
+        _call(-1, "search", "c-neg", {"pattern": "neg", "max_results": -3}),
+        {"step": -1, "kind": "tool_result", "call_id": "c-neg", "ok": True, "output": "neg"},
+        _call(26, "search", "c-omit", {"pattern": "only"}),
+        {"step": 26, "kind": "tool_result", "call_id": "c-omit", "ok": True, "output": "ran"},
+        _call(27, "search", "c-dot", {"pattern": "dot", "path": "."}),
+        {"step": 27, "kind": "tool_result", "call_id": "c-dot", "ok": True, "output": "0 match(es)"},
+        _call(
+            28,
+            "search",
+            "c-uni",
+            {"pattern": "你好", "path": "src/你好.py", "glob": "*.py", "literal": False, "max_results": 5},
+        ),
+        {"step": 28, "kind": "tool_result", "call_id": "c-uni", "ok": True, "output": uni},
+        _call(29, "search", "c-double", {"pattern": "double"}),
+        {"step": 29, "kind": "tool_result", "call_id": "c-double", "ok": True, "output": double_nl},
+        _call(30, "search", "c-trail", {"pattern": "trail"}),
+        {"step": 30, "kind": "tool_result", "call_id": "c-trail", "ok": True, "output": trail},
+        _call(31, "search", "c-extra", {"pattern": "extra"}),
+        {"step": 31, "kind": "tool_result", "call_id": "c-extra", "ok": True, "output": extra},
+        _call(32, "search", "c-loose", {"pattern": "loose"}),
+        {"step": 32, "kind": "tool_result", "call_id": "c-loose", "ok": False, "output": loose},
+        _call(33, "search", "c-stopped0", {"pattern": "stopped0"}),
+        {"step": 33, "kind": "tool_result", "call_id": "c-stopped0", "ok": True, "output": stopped_zero},
+        _call(34, "search", "c-nopattern", {"path": "src", "glob": "*.py"}),
+        {"step": 34, "kind": "tool_result", "call_id": "c-nopattern", "ok": True, "output": "1 match(es)\nfile.py:1: z"},
+        _call(35, "search", "c-false-max", {"pattern": "mf", "max_results": False}),
+        {"step": 35, "kind": "tool_result", "call_id": "c-false-max", "ok": True, "output": plain},
+    ]
+    expected_calls = [
+        _search_row(1, "c-ok", "你好", "src", "*.py", False, 50, "ok", 3, None, False, matches),
+        _search_row(2, "c-trunc", "hit", None, None, None, None, "ok", 3, None, True, truncated),
+        _search_row(3, "c-paren", "foo(bar)", ".", "", True, 10, "ok", 0, 2, False, no_paren),
+        _search_row(4, "c-nested", "a (9 files searched)", "  ", "  ", False, 0, "ok", 0, 0, False, no_nested),
+        _search_row(5, "c-required", "", None, None, None, None, "failed", *none, required),
+        _search_row(6, "c-notfound", "x", "missing.py", None, None, None, "failed", *none, not_found),
+        _search_row(7, "c-badpat", "(", None, None, None, None, "failed", *none, bad_pat),
+        _search_row(8, "c-refused", "secret", "../secret", None, None, None, "failed", *none, refused),
+        _search_row(9, "c-buried", "buried", None, None, None, None, "ok", *none, buried),
+        _search_row(10, "c-body", "one", None, None, None, None, "ok", 2, None, False, body),
+        _search_row(11, "c-num", "num", None, None, None, 1, "failed", 2, None, False, numeric),
+        _search_row(12, "c-flip", "flip", None, None, None, None, "failed", *none, "second failed"),
+        _search_row(11, None, "pwd", None, None, None, None, "unpaired", *none, None),
+        _search_row(11, None, "ls", None, None, None, None, "unpaired", *none, None),
+        _search_row(12, None, "true", None, None, None, None, "unpaired", *none, None),
+        _search_row(None, "c-list", None, None, None, None, None, "unpaired", *none, None),
+        _search_row(13, "c-empty", "", "", "", False, 0, "ok", *none, ""),
+        _search_row(14, "c-space", "  ", "  ", "  ", True, 201, "ok", *none, "ok"),
+        _search_row(15, "c-bad", None, None, None, None, None, "failed", *none, None),
+        _search_row(16, "c-float", "f", None, None, None, None, "ok", 1, None, False, plain),
+        _search_row(17, "c-strmax", "s", None, None, None, None, "failed", *none, required),
+        _search_row(18, "c-boolmax", "b", None, None, False, None, "ok", 1, None, True, stopped_other),
+        _search_row(19, "c-no-args", None, None, None, None, None, "failed", *none, None),
+        _search_row(20, "c-long", "a\nb", "p\nq", "*.py\n*.md", True, 40, "ok", 4, None, False, long_output),
+        _search_row(21, "c-shared", "first", "src/first.py", None, None, None, "ok", 8, None, False, shared),
+        _search_row(21, "c-shared", "second", None, "*.py", None, None, "ok", 8, None, False, shared),
+        _search_row(22, "c-early", "early", None, None, None, None, "ok", 0, 5, False, early),
+        _search_row(23, "c-drop", "drop", None, None, None, None, "ok", *none, None),
+        _search_row(24, " ", "space", None, None, None, None, "failed", *none, "id kept"),
+        _search_row(25, "c-nl", "\n", "\n", "\n", None, None, "unpaired", *none, None),
+        _search_row(0, "c-zero", "zero", ".", None, None, None, "ok", *none, "zero"),
+        _search_row(-1, "c-neg", "neg", None, None, None, -3, "ok", *none, "neg"),
+        _search_row(26, "c-omit", "only", None, None, None, None, "ok", *none, "ran"),
+        _search_row(27, "c-dot", "dot", ".", None, None, None, "ok", 0, None, False, "0 match(es)"),
+        _search_row(28, "c-uni", "你好", "src/你好.py", "*.py", False, 5, "ok", 1, None, False, uni),
+        _search_row(29, "c-double", "double", None, None, None, None, "ok", *none, double_nl),
+        _search_row(30, "c-trail", "trail", None, None, None, None, "ok", 0, 3, False, trail),
+        _search_row(31, "c-extra", "extra", None, None, None, None, "ok", *none, extra),
+        _search_row(32, "c-loose", "loose", None, None, None, None, "failed", *none, loose),
+        _search_row(33, "c-stopped0", "stopped0", None, None, None, None, "ok", 0, None, True, stopped_zero),
+        _search_row(34, "c-nopattern", None, "src", "*.py", None, None, "ok", 1, None, False, "1 match(es)\nfile.py:1: z"),
+        _search_row(35, "c-false-max", "mf", None, None, None, None, "ok", 1, None, False, plain),
+    ]
+    try:
+        payload = session_search(events)
+    finally:
+        monkeypatch.setattr(os, "walk", real_walk)
+        monkeypatch.setattr(re, "compile", real_compile)
+    n_ok = sum(row["status"] == "ok" for row in expected_calls)
+    n_failed = sum(row["status"] == "failed" for row in expected_calls)
+    n_unpaired = sum(row["status"] == "unpaired" for row in expected_calls)
+    assert list(payload) == ["session_id", "n", "n_ok", "n_failed", "n_unpaired", "calls"]
+    assert payload == {
+        "session_id": "sess-1",
+        "n": len(expected_calls),
+        "n_ok": n_ok,
+        "n_failed": n_failed,
+        "n_unpaired": n_unpaired,
+        "calls": expected_calls,
+    }
+    assert payload["n_ok"] + payload["n_failed"] + payload["n_unpaired"] == payload["n"]
+    keys = [
+        "step",
+        "call_id",
+        "pattern",
+        "path",
+        "glob",
+        "literal",
+        "max_results",
+        "status",
+        "match_count",
+        "files_searched",
+        "truncated",
+        "output",
+    ]
+    for call in payload["calls"]:
+        assert list(call) == keys
+        assert call["status"] in {"ok", "failed", "unpaired"}
+    patterns = [call["pattern"] for call in payload["calls"]]
+    assert "ignored-space" not in patterns
+    assert "ignored-case" not in patterns
+    assert "ignored-none" not in patterns
+    assert "SHOULD-NOT-LIST" not in patterns
+    assert "" in patterns
+    assert "  " in patterns
+    assert "a\nb" in patterns
+    assert "你好" in patterns
+    outputs = [call["output"] for call in payload["calls"]]
+    assert "FIRST-HEADER-SHOULD-DROP" not in "".join(item or "" for item in outputs)
+    assert "kept-then-dropped" not in "".join(item or "" for item in outputs)
+    assert "ignored-empty-id" not in "".join(item or "" for item in outputs)
+    assert "ghosted" not in "".join(item or "" for item in outputs)
+    assert "9 match(es)" not in outputs
+    assert matches in outputs
+    buried_row = payload["calls"][8]
+    assert buried_row["status"] == "ok"
+    assert buried_row["match_count"] is None
+    assert buried_row["files_searched"] is None
+    assert buried_row["truncated"] is None
+    assert "3 match(es)" in buried_row["output"]
+    body_row = payload["calls"][9]
+    assert body_row["match_count"] == 2
+    assert body_row["files_searched"] is None
+    assert "src/a.py:2: two" in body_row["output"]
+    assert payload["calls"][10]["status"] == "failed"
+    assert payload["calls"][10]["match_count"] == 2
+    assert payload["calls"][3]["files_searched"] == 0
+    assert payload["calls"][3]["match_count"] == 0
+    assert payload["calls"][33]["match_count"] == 0
+    assert payload["calls"][33]["files_searched"] is None
+    assert payload["calls"][1]["path"] is None
+    assert payload["calls"][1]["max_results"] is None
+    assert payload["calls"][32]["path"] is None
+    assert payload["calls"][32]["max_results"] is None
+    assert payload["calls"][21]["max_results"] is None
+    assert payload["calls"][21]["truncated"] is True
+    assert payload["calls"][17]["max_results"] == 201
+    assert payload["calls"][41]["max_results"] is None
+    assert payload["calls"][19]["literal"] is None
+    assert payload["calls"][19]["max_results"] is None
+    assert payload["calls"][16]["pattern"] == ""
+    assert payload["calls"][16]["output"] == ""
+    assert payload["calls"][28]["call_id"] == " "
+    assert payload["calls"][27]["output"] is None
+    assert payload["calls"][27]["match_count"] is None
+    assert payload["calls"][7]["status"] == "failed"
+    assert payload["calls"][7]["match_count"] is None
+    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "a.py").exists()
+    assert not (tmp_path / "lint.py").exists()
+    assert not (tmp_path / "notes").exists()
+
+    text = format_search(payload)
+    assert text.startswith(
+        f"session sess-1\nsearch calls={payload['n']} ok={payload['n_ok']} "
+        f"failed={payload['n_failed']} unpaired={payload['n_unpaired']}\n"
+    )
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+
+    def block(call_id: str) -> str:
+        marker = f"call_id={call_id}"
+        start = text.index(marker)
+        line_start = text.rfind("\n", 0, start) + 1
+        rest = text[line_start:]
+        end = rest.find("\n\n")
+        if end == -1:
+            return rest[:-1] if rest.endswith("\n") else rest
+        return rest[:end]
+
+    assert block("c-ok") == (
+        "step=1 call_id=c-ok status=ok max_results=50\n"
+        "  pattern: 你好\n"
+        "  path: src\n"
+        "  glob: *.py\n"
+        "  literal: false\n"
+        "  result: matches=3 truncated=false\n"
+        "  output: 3 match(es) src/a.py:1: 你好 src/b.py:2: beta"
+    )
+    assert block("c-trunc") == (
+        "step=2 call_id=c-trunc status=ok\n"
+        "  pattern: hit\n"
+        "  path: (none)\n"
+        "  result: matches=3 truncated=true\n"
+        "  output: 3 match(es) (stopped at max_results=50) src/a.py:1: hit"
+    )
+    assert block("c-paren") == (
+        "step=3 call_id=c-paren status=ok max_results=10\n"
+        "  pattern: foo(bar)\n"
+        "  path: .\n"
+        "  glob: \n"
+        "  literal: true\n"
+        "  result: matches=0 files_searched=2 truncated=false\n"
+        "  output: No matches for 'foo(bar)' (2 files searched)"
+    )
+    assert block("c-nested") == (
+        "step=4 call_id=c-nested status=ok max_results=0\n"
+        "  pattern: a (9 files searched)\n"
+        "  path:   \n"
+        "  glob:   \n"
+        "  literal: false\n"
+        "  result: matches=0 files_searched=0 truncated=false\n"
+        "  output: No matches for 'a (9 files searched)' (0 files searched)"
+    )
+    assert block("c-required") == (
+        "step=5 call_id=c-required status=failed\n"
+        "  pattern: \n"
+        "  path: (none)\n"
+        "  output: pattern is required"
+    )
+    assert block("c-buried") == (
+        "step=9 call_id=c-buried status=ok\n"
+        "  pattern: buried\n"
+        "  path: (none)\n"
+        "  output: note 3 match(es) src/a.py:1: buried"
+    )
+    assert "result:" not in block("c-buried")
+    assert block("c-refused") == (
+        "step=8 call_id=c-refused status=failed\n"
+        "  pattern: secret\n"
+        "  path: ../secret\n"
+        "  output: Refused: path is outside the workspace"
+    )
+    long_preview = "4 match(es) " + ("x" * 105) + "..."
+    assert block("c-long") == (
+        "step=20 call_id=c-long status=ok max_results=40\n"
+        "  pattern:\n"
+        "    a\n"
+        "    b\n"
+        "  path:\n"
+        "    p\n"
+        "    q\n"
+        "  glob:\n"
+        "    *.py\n"
+        "    *.md\n"
+        "  literal: true\n"
+        "  result: matches=4 truncated=false\n"
+        f"  output: {long_preview}"
+    )
+    assert long_output not in text
+    assert ("x" * 106) not in text
+    assert block("c-omit") == (
+        "step=26 call_id=c-omit status=ok\n"
+        "  pattern: only\n"
+        "  path: (none)\n"
+        "  output: ran"
+    )
+    assert "max_results=50\n" not in block("c-omit")
+    assert block("c-neg") == (
+        "step=-1 call_id=c-neg status=ok max_results=-3\n"
+        "  pattern: neg\n"
+        "  path: (none)\n"
+        "  output: neg"
+    )
+    assert block("c-zero") == (
+        "step=0 call_id=c-zero status=ok\n"
+        "  pattern: zero\n"
+        "  path: .\n"
+        "  output: zero"
+    )
+    assert block("c-nl") == (
+        "step=25 call_id=c-nl status=unpaired\n"
+        "  pattern:\n"
+        "    \n"
+        "    \n"
+        "  path:\n"
+        "    \n"
+        "    \n"
+        "  glob:\n"
+        "    \n"
+        "    "
+    )
+    assert block("c-list") == (
+        "step=? call_id=c-list status=unpaired\n"
+        "  pattern: (none)\n"
+        "  path: (none)"
+    )
+    assert (
+        "step=24 call_id=  status=failed\n"
+        "  pattern: space\n"
+        "  path: (none)\n"
+        "  output: id kept"
+    ) in text
+    assert "SHOULD-NOT-LIST" not in text
+    assert "ghosted" not in text
+    assert "ignored-space" not in text
+    assert "FIRST-HEADER-SHOULD-DROP" not in text
+    assert "你好" in text
+    assert "max_results=1.5" not in text
+    assert "max_results=True" not in text
+    assert "max_results=False" not in text
+    assert "literal: 1" not in text
+    assert "result: matches=0 files_searched=0 truncated=false" in text
+
+
+def test_session_search_empty_events_and_format() -> None:
+    assert session_search([]) == {
+        "session_id": "",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_search(session_search([])) == (
+        "session (unknown)\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_search({"session_id": "s", "calls": []}) == (
+        "session s\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_search({"session_id": "s", "calls": None}) == (
+        "session s\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_search({}) == "session (unknown)\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    assert format_search({"session_id": ""}) == (
+        "session (unknown)\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_search({"session_id": 12}) == (
+        "session (unknown)\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_search(None) == (  # type: ignore[arg-type]
+        "session (unknown)\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    fallback = session_search(
+        [{"kind": "final", "step": 1, "content": "done"}],
+        session_id="from-stem",
+    )
+    assert fallback == {
+        "session_id": "from-stem",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_search(fallback) == (
+        "session from-stem\nsearch calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    logged = session_search(
+        [
+            {
+                "session_id": "",
+                "kind": "tool_call",
+                "tool": "search",
+                "call_id": "c",
+                "arguments": {"pattern": "你好"},
+            },
+            {"session_id": "later", "kind": "final", "step": 2, "content": "done"},
+        ],
+        session_id="from-stem",
+    )
+    assert logged["session_id"] == "later"
+    assert logged["n"] == 1
+    assert logged["n_unpaired"] == 1
+    assert logged["calls"] == [
+        _search_row(None, "c", "你好", None, None, None, None, "unpaired", None, None, None, None)
+    ]
+    exact = "y" * 120
+    over = "y" * 121
+    spaced = "   \n  "
+    skipped = format_search(
+        {
+            "session_id": "s",
+            "n": True,
+            "n_ok": "1",
+            "n_failed": None,
+            "n_unpaired": 1.5,
+            "calls": [
+                None,
+                "search",
+                {
+                    "step": None,
+                    "call_id": None,
+                    "pattern": None,
+                    "path": None,
+                    "glob": None,
+                    "literal": None,
+                    "max_results": True,
+                    "status": None,
+                    "match_count": None,
+                    "files_searched": 0,
+                    "truncated": False,
+                    "output": None,
+                },
+                {
+                    "step": 1,
+                    "call_id": "",
+                    "pattern": "find me",
+                    "path": "src/a.py",
+                    "glob": None,
+                    "literal": 1,
+                    "max_results": 2,
+                    "status": "ok",
+                    "match_count": True,
+                    "files_searched": 0,
+                    "truncated": False,
+                    "output": "hi\nthere",
+                },
+                {
+                    "step": 2,
+                    "call_id": "c-empty-out",
+                    "pattern": "",
+                    "path": "",
+                    "glob": "",
+                    "literal": False,
+                    "max_results": False,
+                    "status": "ok",
+                    "match_count": 0,
+                    "files_searched": 0,
+                    "truncated": False,
+                    "output": "",
+                },
+                {
+                    "step": 3,
+                    "call_id": "c-exact",
+                    "pattern": "add",
+                    "path": "tests/exact.py",
+                    "glob": "*.py",
+                    "literal": True,
+                    "max_results": 30,
+                    "status": "failed",
+                    "match_count": 1,
+                    "files_searched": None,
+                    "truncated": True,
+                    "output": exact + "\n",
+                },
+                {
+                    "step": 4,
+                    "call_id": "c-over",
+                    "pattern": "a\n\nb",
+                    "path": "p\nq",
+                    "glob": None,
+                    "literal": "true",
+                    "max_results": 1.5,
+                    "status": "failed",
+                    "match_count": 4,
+                    "files_searched": True,
+                    "truncated": "false",
+                    "output": over,
+                },
+                {
+                    "step": 5,
+                    "call_id": "c-spaces",
+                    "pattern": "  pat  ",
+                    "path": "  tests  ",
+                    "glob": "  *.py  ",
+                    "literal": True,
+                    "max_results": 0,
+                    "status": "ok",
+                    "match_count": 0,
+                    "files_searched": 8,
+                    "truncated": False,
+                    "output": spaced,
+                },
+                {
+                    "step": -1,
+                    "call_id": "c-glob",
+                    "pattern": "p",
+                    "path": "dir",
+                    "glob": "a\nb",
+                    "literal": False,
+                    "max_results": -5,
+                    "status": "unpaired",
+                    "match_count": 2,
+                    "truncated": False,
+                    "output": None,
+                },
+                {
+                    "step": 6,
+                    "call_id": " ",
+                    "pattern": "\n",
+                    "path": "\n",
+                    "status": "",
+                    "match_count": 0,
+                    "files_searched": 1,
+                    "truncated": True,
+                    "output": "你好",
+                },
+            ],
+        }
+    )
+    assert skipped == (
+        "session s\n"
+        "search calls=0 ok=0 failed=0 unpaired=0\n"
+        "\n"
+        "step=? call_id=(none) status=\n"
+        "  pattern: (none)\n"
+        "  path: (none)\n"
+        "\n"
+        "step=1 call_id=(none) status=ok max_results=2\n"
+        "  pattern: find me\n"
+        "  path: src/a.py\n"
+        "  output: hi there\n"
+        "\n"
+        "step=2 call_id=c-empty-out status=ok\n"
+        "  pattern: \n"
+        "  path: \n"
+        "  glob: \n"
+        "  literal: false\n"
+        "  result: matches=0 files_searched=0 truncated=false\n"
+        "  output:\n"
+        "\n"
+        "step=3 call_id=c-exact status=failed max_results=30\n"
+        "  pattern: add\n"
+        "  path: tests/exact.py\n"
+        "  glob: *.py\n"
+        "  literal: true\n"
+        "  result: matches=1 truncated=true\n"
+        f"  output: {exact}\n"
+        "\n"
+        "step=4 call_id=c-over status=failed\n"
+        "  pattern:\n"
+        "    a\n"
+        "    \n"
+        "    b\n"
+        "  path:\n"
+        "    p\n"
+        "    q\n"
+        "  result: matches=4\n"
+        f"  output: {'y' * 117}...\n"
+        "\n"
+        "step=5 call_id=c-spaces status=ok max_results=0\n"
+        "  pattern:   pat  \n"
+        "  path:   tests  \n"
+        "  glob:   *.py  \n"
+        "  literal: true\n"
+        "  result: matches=0 files_searched=8 truncated=false\n"
+        "  output:       \n"
+        "\n"
+        "step=-1 call_id=c-glob status=unpaired max_results=-5\n"
+        "  pattern: p\n"
+        "  path: dir\n"
+        "  glob:\n"
+        "    a\n"
+        "    b\n"
+        "  literal: false\n"
+        "  result: matches=2 truncated=false\n"
+        "\n"
+        "step=6 call_id=  status=\n"
+        "  pattern:\n"
+        "    \n"
+        "    \n"
+        "  path:\n"
+        "    \n"
+        "    \n"
+        "  result: matches=0 files_searched=1 truncated=true\n"
+        "  output: 你好\n"
+    )
+    over_block = skipped.split("call_id=c-over", 1)[1].split("call_id=c-spaces", 1)[0]
+    assert f"{'y' * 117}..." in over_block
+    assert "y" * 118 not in over_block
+    assert "result:" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+    assert "matches=0" not in skipped.split("status=\n", 1)[1].split("max_results=2", 1)[0]
+    assert "files_searched=0" not in skipped.split("max_results=2", 1)[1].split("c-empty-out", 1)[0]
