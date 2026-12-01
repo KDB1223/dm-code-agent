@@ -13,6 +13,7 @@ from dm_agent.present import (
     format_files,
     format_patch,
     format_pytest,
+    format_search,
     format_shell,
     format_timing,
     format_tools,
@@ -26,6 +27,7 @@ from dm_agent.session import (
     session_files,
     session_patch,
     session_pytest,
+    session_search,
     session_shell,
     session_timing,
     session_tools,
@@ -647,7 +649,7 @@ def test_sessions_help_lists_failures(capsys) -> None:
     assert caught.value.code == 0
     help_text = capsys.readouterr().out
     assert (
-        "{list,show,stats,changes,patch,files,tools,failures,timing,shell,pytest,compare,replay,html}"
+        "{list,show,stats,changes,patch,files,tools,failures,timing,shell,pytest,search,compare,replay,html}"
         in help_text
     )
     assert "Tools are not executed and the model is not called." in " ".join(help_text.split())
@@ -1405,6 +1407,412 @@ def test_pytest_errors_match_sibling_commands(monkeypatch, tmp_path: Path, capsy
     assert pytest_exit.value.code == stats_exit.value.code == 2
     assert pytest_err.strip().splitlines()[-1].replace("pytest", "stats") == stats_err.strip().splitlines()[-1]
     assert "the following arguments are required: session_id" in pytest_err
+    assert "the following arguments are required: session_id" in stats_err
+
+
+def test_sessions_help_lists_search(capsys) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["sessions", "--help"])
+    assert caught.value.code == 0
+    parent = capsys.readouterr().out
+    folded = " ".join(parent.split())
+    assert "search" in parent
+    assert "List every search call recorded in the log, including successes, refusals, and failures." in folded
+    assert "Only reads the JSONL." in folded
+    assert "Does not run the search tool or call a model." in folded
+
+    with pytest.raises(SystemExit) as search_help:
+        main(["sessions", "search", "--help"])
+    assert search_help.value.code == 0
+    text = capsys.readouterr().out
+    folded = " ".join(text.split())
+    assert "List every search call recorded in the log, including successes, refusals, and failures." in folded
+    assert "Only reads the JSONL." in folded
+    assert "Does not run the search tool or call a model." in folded
+    assert "search" in folded
+    assert "--json" in text
+    assert "--workspace" in text
+    assert "--config" in text
+    assert "--log-dir" in text
+
+    with pytest.raises(SystemExit) as bare:
+        main(["sessions"])
+    assert bare.value.code == 0
+    assert "search" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as choice:
+        main(["sessions", "help"])
+    assert choice.value.code == 2
+    assert "search" in capsys.readouterr().err
+
+
+def test_search_json_is_offline_and_matches_helper(monkeypatch, tmp_path: Path, capsys) -> None:
+    import os
+    import re
+
+    import dm_agent.tools.search as search_mod
+
+    _isolate(monkeypatch, tmp_path)
+    log = _sample_log(tmp_path)
+    body = "2 match(es)\n你好.py:1: 你好"
+    log.append(
+        kind="tool_call",
+        step=3,
+        tool="search",
+        call_id="c-ok",
+        arguments={
+            "pattern": "你好",
+            "path": "src",
+            "glob": "*.py",
+            "literal": False,
+            "max_results": 40,
+        },
+    )
+    log.append(
+        kind="tool_result",
+        step=3,
+        tool="search",
+        call_id="c-ok",
+        ok=True,
+        output=body,
+    )
+    log.append(
+        kind="tool_call",
+        step=4,
+        tool="search",
+        call_id="c-bad",
+        arguments={"pattern": ""},
+    )
+    log.append(
+        kind="tool_result",
+        step=4,
+        tool="search",
+        call_id="c-bad",
+        ok=False,
+        output="pattern is required",
+    )
+    log.append(
+        kind="tool_call",
+        step=5,
+        tool="run_pytest",
+        call_id="c-py",
+        arguments={"path": "tests"},
+    )
+    log.append(
+        kind="tool_result",
+        step=5,
+        tool="run_pytest",
+        call_id="c-py",
+        ok=False,
+        output="3 match(es)\nSHOULD-NOT-LIST",
+    )
+    log.append(
+        kind="tool_call",
+        step=6,
+        tool="run_shell",
+        call_id="c-shell",
+        arguments={"command": "echo SHOULD-NOT-LIST"},
+    )
+    log.append(
+        kind="tool_result",
+        step=6,
+        tool="run_shell",
+        call_id="c-shell",
+        ok=True,
+        output="No matches for 'x' (1 files searched)",
+    )
+    log.append(
+        kind="tool_call",
+        step=7,
+        tool="search",
+        call_id="c-open",
+        arguments={"pattern": "pwd", "max_results": 1.5},
+    )
+
+    real_compile = re.compile
+    real_walk = os.walk
+    real_chdir = os.chdir
+
+    def boom(*args, **kwargs):
+        raise AssertionError("search inventory must not run search or call the model")
+
+    def _search_parser_frame() -> bool:
+        """True when the search tool or the inventory parser is on the stack.
+
+        ``Path.glob`` compiles ``*.jsonl`` while resolving the log, and
+        argparse compiles its own help pattern. Those calls are outside
+        the inventory. A compile, walk, or chdir from the search tool or
+        from ``session_search`` is not.
+        """
+        import traceback
+
+        for frame in traceback.extract_stack():
+            path = frame.filename.replace("\\", "/")
+            if path.endswith("dm_agent/tools/search.py"):
+                return True
+            if frame.name in {
+                "session_search",
+                "_parse_search_output",
+                "_parse_search_no_matches",
+                "_parse_search_matches",
+            }:
+                return True
+        return False
+
+    def _command_frame() -> bool:
+        if _search_parser_frame():
+            return True
+        import traceback
+
+        return any(frame.name == "cmd_search" for frame in traceback.extract_stack())
+
+    def guarded_compile(*args, **kwargs):
+        if _search_parser_frame():
+            raise AssertionError("search inventory must not compile a pattern")
+        return real_compile(*args, **kwargs)
+
+    def guarded_walk(*args, **kwargs):
+        if _command_frame():
+            raise AssertionError("search inventory must not walk the filesystem")
+        return real_walk(*args, **kwargs)
+
+    def guarded_chdir(*args, **kwargs):
+        if _command_frame():
+            raise AssertionError("search inventory must not chdir")
+        return real_chdir(*args, **kwargs)
+
+    monkeypatch.setattr(search_mod, "search", boom)
+    monkeypatch.setattr(os, "walk", guarded_walk)
+    monkeypatch.setattr(re, "compile", guarded_compile)
+    monkeypatch.setattr(os, "chdir", guarded_chdir)
+    monkeypatch.setattr("dm_agent.cli.build_registry", boom)
+    monkeypatch.setattr("dm_agent.cli.Agent", boom)
+    monkeypatch.setattr("dm_agent.cli.OpenAICompatibleLLM", boom)
+
+    try:
+        assert main(["sessions", "search", log.session_id[:12], "--workspace", str(tmp_path), "--json"]) == 0
+        first = capsys.readouterr().out
+        assert main(["sessions", "search", log.session_id, "--workspace", str(tmp_path), "--json"]) == 0
+        second = capsys.readouterr().out
+        assert main(["sessions", "search", log.session_id, "--workspace", str(tmp_path)]) == 0
+        text = capsys.readouterr().out
+        empty = log.path.parent / "20261108T100800Z-empty.jsonl"
+        empty.write_text("", encoding="utf-8")
+        assert main(["sessions", "search", empty.stem, "--workspace", str(tmp_path), "--json"]) == 0
+        empty_out = capsys.readouterr().out
+        assert main(["sessions", "search", empty.stem, "--workspace", str(tmp_path)]) == 0
+        empty_text = capsys.readouterr().out
+        other = SessionLog.create(log.path.parent)
+        other.append(
+            kind="tool_call",
+            step=1,
+            tool="run_pytest",
+            call_id="c-only-pytest",
+            arguments={"path": "tests"},
+        )
+        other.append(
+            kind="tool_result",
+            step=1,
+            tool="run_pytest",
+            call_id="c-only-pytest",
+            ok=False,
+            output="failed",
+        )
+        other.append(
+            kind="tool_call",
+            step=2,
+            tool="run_shell",
+            call_id="c-only-shell",
+            arguments={"command": "true"},
+        )
+        other.append(
+            kind="tool_result",
+            step=2,
+            tool="run_shell",
+            call_id="c-only-shell",
+            ok=False,
+            output="failed",
+        )
+        assert main(["sessions", "search", other.session_id, "--workspace", str(tmp_path), "--json"]) == 0
+        other_out = capsys.readouterr().out
+        custom = tmp_path / "custom-logs"
+        custom_log = SessionLog.create(custom)
+        custom_log.append(
+            kind="tool_call",
+            step=1,
+            tool="search",
+            call_id="c-custom",
+            arguments={"pattern": "alpha", "path": "src"},
+        )
+        custom_log.append(
+            kind="tool_result",
+            step=1,
+            tool="search",
+            call_id="c-custom",
+            ok=False,
+            output="Path not found: src",
+        )
+        assert (
+            main(
+                [
+                    "sessions",
+                    "search",
+                    custom_log.session_id,
+                    "--workspace",
+                    str(tmp_path),
+                    "--log-dir",
+                    str(custom),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        custom_out = capsys.readouterr().out
+    finally:
+        monkeypatch.setattr(os, "walk", real_walk)
+        monkeypatch.setattr(re, "compile", real_compile)
+        monkeypatch.setattr(os, "chdir", real_chdir)
+
+    assert first == second
+    expected = session_search(load_events(log.path), session_id=log.session_id)
+    assert first == json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+    payload = json.loads(first)
+    assert payload["session_id"] == log.session_id
+    assert payload["n"] == 3
+    assert payload["n_ok"] == 1
+    assert payload["n_failed"] == 1
+    assert payload["n_unpaired"] == 1
+    assert [item["call_id"] for item in payload["calls"]] == ["c-ok", "c-bad", "c-open"]
+    assert payload["calls"][0]["pattern"] == "你好"
+    assert payload["calls"][0]["path"] == "src"
+    assert payload["calls"][0]["glob"] == "*.py"
+    assert payload["calls"][0]["literal"] is False
+    assert payload["calls"][0]["max_results"] == 40
+    assert payload["calls"][0]["status"] == "ok"
+    assert payload["calls"][0]["match_count"] == 2
+    assert payload["calls"][0]["files_searched"] is None
+    assert payload["calls"][0]["truncated"] is False
+    assert payload["calls"][0]["output"] == body
+    assert "你好" in payload["calls"][0]["output"]
+    assert payload["calls"][1]["status"] == "failed"
+    assert payload["calls"][1]["pattern"] == ""
+    assert payload["calls"][1]["output"] == "pattern is required"
+    assert payload["calls"][1]["match_count"] is None
+    assert payload["calls"][1]["files_searched"] is None
+    assert payload["calls"][1]["truncated"] is None
+    assert payload["calls"][2]["status"] == "unpaired"
+    assert payload["calls"][2]["max_results"] is None
+    assert payload["calls"][2]["output"] is None
+    assert payload["calls"][2]["match_count"] is None
+    assert "c1" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-py" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-shell" not in [item["call_id"] for item in payload["calls"]]
+    assert "SHOULD-NOT-LIST" not in first
+    assert "你好" in first
+    assert "\\u" not in first
+    assert not (tmp_path / "a.py").exists()
+    assert not (tmp_path / "src").exists()
+
+    assert text == f"file {log.path}\n" + format_search(expected)
+    assert "search calls=3 ok=1 failed=1 unpaired=1" in text
+    assert "pattern: 你好" in text
+    assert "status=failed" in text
+    assert "pattern is required" in text
+    assert "result: matches=2 truncated=false" in text
+
+    empty_payload = json.loads(empty_out)
+    assert empty_payload["session_id"] == empty.stem
+    assert empty_payload["n"] == 0
+    assert empty_payload["n_ok"] == 0
+    assert empty_payload["n_failed"] == 0
+    assert empty_payload["n_unpaired"] == 0
+    assert empty_payload["calls"] == []
+    assert "search calls=0 ok=0 failed=0 unpaired=0" in empty_text
+
+    other_payload = json.loads(other_out)
+    assert other_payload["n"] == 0
+    assert other_payload["calls"] == []
+
+    custom_payload = json.loads(custom_out)
+    assert custom_payload["n"] == 1
+    assert custom_payload["n_failed"] == 1
+    assert custom_payload["calls"][0]["pattern"] == "alpha"
+    assert custom_payload["calls"][0]["path"] == "src"
+    assert custom_payload["calls"][0]["status"] == "failed"
+    assert custom_payload["calls"][0]["match_count"] is None
+    assert custom_payload["calls"][0]["output"] == "Path not found: src"
+
+
+def test_search_errors_match_sibling_commands(monkeypatch, tmp_path: Path, capsys) -> None:
+    _isolate(monkeypatch, tmp_path)
+
+    assert main(["sessions", "search", "missing", "--workspace", str(tmp_path)]) == 1
+    search_err = capsys.readouterr().err
+    assert main(["sessions", "stats", "missing", "--workspace", str(tmp_path)]) == 1
+    assert search_err == capsys.readouterr().err
+    assert search_err == "error: session not found: missing\n"
+
+    log_dir = tmp_path / ".dm-agent" / "sessions"
+    log_dir.mkdir(parents=True)
+    for suffix in ("aaa111", "aaa222"):
+        path = log_dir / f"20260101T000000Z-{suffix}.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "ts": "2026-01-01T00:00:00.000Z",
+                    "session_id": path.stem,
+                    "seq": 1,
+                    "step": 0,
+                    "kind": "session_start",
+                    "task": suffix,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    assert main(["sessions", "search", "20260101T000000Z-aaa", "--workspace", str(tmp_path)]) == 1
+    search_err = capsys.readouterr().err
+    assert main(["sessions", "show", "20260101T000000Z-aaa", "--workspace", str(tmp_path)]) == 1
+    assert search_err == capsys.readouterr().err
+    assert "ambiguous" in search_err
+
+    assert main(["sessions", "search", "bad/id", "--workspace", str(tmp_path)]) == 1
+    search_err = capsys.readouterr().err
+    assert main(["sessions", "stats", "bad/id", "--workspace", str(tmp_path)]) == 1
+    assert search_err == capsys.readouterr().err
+    assert "invalid session id" in search_err
+
+    assert main(["sessions", "search", ".hidden", "--workspace", str(tmp_path)]) == 1
+    search_err = capsys.readouterr().err
+    assert main(["sessions", "files", ".hidden", "--workspace", str(tmp_path)]) == 1
+    assert search_err == capsys.readouterr().err
+
+    missing_cfg = tmp_path / "missing.toml"
+    assert (
+        main(
+            [
+                "sessions",
+                "search",
+                "missing",
+                "--config",
+                str(missing_cfg),
+                "--workspace",
+                str(tmp_path),
+            ]
+        )
+        == 2
+    )
+    assert "not found" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as search_exit:
+        main(["sessions", "search", "--workspace", str(tmp_path)])
+    search_err = capsys.readouterr().err
+    with pytest.raises(SystemExit) as stats_exit:
+        main(["sessions", "stats", "--workspace", str(tmp_path)])
+    stats_err = capsys.readouterr().err
+    assert search_exit.value.code == stats_exit.value.code == 2
+    assert search_err.strip().splitlines()[-1].replace("search", "stats") == stats_err.strip().splitlines()[-1]
+    assert "the following arguments are required: session_id" in search_err
     assert "the following arguments are required: session_id" in stats_err
 
 

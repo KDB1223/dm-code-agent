@@ -81,6 +81,7 @@ dm-agent sessions failures <id> --workspace examples/demo_workspace
 dm-agent sessions timing <id> --workspace examples/demo_workspace
 dm-agent sessions shell <id> --workspace examples/demo_workspace
 dm-agent sessions pytest <id> --workspace examples/demo_workspace
+dm-agent sessions search <id> --workspace examples/demo_workspace
 dm-agent sessions compare <id-a> <id-b> --workspace examples/demo_workspace
 dm-agent sessions replay <id> --workspace examples/demo_workspace
 ```
@@ -118,6 +119,8 @@ examples/demo_workspace/.dm-agent/sessions/<id>.jsonl
 `dm-agent sessions shell` 只读同一份 JSONL，按日志顺序列出每一次 `run_shell` 调用，包括成功的调用，并带上记下的命令。状态是 `ok`、`failed` 或 `unpaired`。被拒绝的命令在结果不是成功时记为 `failed`。它不重新执行命令，不需要 API key，也不会调用模型或对照工作区。空日志和失败的调用仍然成功退出。
 
 `dm-agent sessions pytest` 只读同一份 JSONL，按日志顺序列出每一次 `run_pytest` 调用，包括成功的调用，并带上记下的测试路径、keyword，以及结果头里已有的 passed/failed/errors 计数。状态是 `ok`、`failed` 或 `unpaired`。没有结构化头时这些计数为空，而不是 0。它不重新执行 pytest，不需要 API key，也不会调用模型或对照工作区。空日志和失败的调用仍然成功退出。
+
+`dm-agent sessions search` 只读同一份 JSONL，按日志顺序列出每一次 `search` 调用，包括成功的调用。每条带上记下的 pattern、path、glob、literal、max_results 和配对状态；结果头格式正确时还带上从该头复制的 match_count、files_searched、truncated。记下的 0 仍然是 0，对不上的输出这些字段为空而不是 0。它不是对当前工作区的实时搜索，不会编译 pattern、遍历文件、调用模型，也不需要 API key。空日志和失败的调用仍然成功退出。加上 `--json` 时输出同一份清单，其中包含完整的输出字符串。
 
 `dm-agent sessions compare` 只读两份已有 JSONL，比较基线会话和候选会话。差值是候选减去基线：回合数、失败条数（与 `failures` 列出的条数相同）、各工具的调用次数，以及成功 `edit_file` / `write_file` 记下的路径。路径按日志原文比较。它不是当前工作区的 diff，也不是模型质量分。不需要 API key，也不会重新执行工具。两边不同时命令仍然成功退出。
 

@@ -559,6 +559,130 @@ def format_pytest(payload: dict[str, Any]) -> str:
     return head + "\n" + "\n\n".join(blocks) + "\n"
 
 
+def _search_max_results(value: Any) -> str | None:
+    """Decimal text for a logged int. Bools, floats, and other types are omitted."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return str(value)
+
+
+def _search_session_id(session_id: Any) -> str:
+    """Non-empty string id, or ``(unknown)`` when it is missing or not a string."""
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return "(unknown)"
+
+
+def _search_result_line(item: dict[str, Any]) -> str | None:
+    """The ``result:`` line, or None when ``match_count`` was not parsed.
+
+    ``match_count`` must be an int. Bools are not ints. ``files_searched``
+    and ``truncated`` are appended only when they have the recorded type.
+    A parsed 0 is printed as 0.
+    """
+    count = item.get("match_count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        return None
+    parts = [f"result: matches={count}"]
+    files = item.get("files_searched")
+    if isinstance(files, int) and not isinstance(files, bool):
+        parts.append(f"files_searched={files}")
+    truncated = item.get("truncated")
+    if isinstance(truncated, bool):
+        parts.append("truncated=true" if truncated else "truncated=false")
+    return "  " + " ".join(parts)
+
+
+def format_search(payload: dict[str, Any]) -> str:
+    """Text for ``sessions search``. Field order is fixed.
+
+    The first line names the session. A missing or non-string id is
+    ``(unknown)``. The next line is ``search calls={n} ok={n_ok}
+    failed={n_failed} unpaired={n_unpaired}``. Counts come from the
+    payload. A bool or other non-int count is printed as 0. Zero calls
+    are those two lines and a trailing newline, with no extra blank line.
+
+    Otherwise a blank line, then one block per call in payload order.
+    Blocks are separated by one blank line, and a trailing newline
+    follows the last block. A non-list ``calls`` value is empty. An
+    entry that is not a dict is skipped. The summary counts are not
+    recomputed from the blocks.
+
+    A block starts with ``step={step} call_id={call_id} status={status}``.
+    A missing step is ``step=?``. A null call id is ``call_id=(none)``.
+    A logged ``max_results`` is appended when it is an int and not a bool.
+    ``pattern`` is always shown. A non-string pattern is ``pattern: (none)``.
+    A string pattern is printed as recorded, including an empty or
+    whitespace-only string. A value that contains a newline is indented
+    the same way ``format_pytest`` indents a path. ``path`` uses that same
+    rule, with ``path: (none)`` when it is not a string. ``glob`` is
+    printed only when it is a string. ``literal: true`` or ``literal: false``
+    is printed only when ``literal`` is a bool. The ``result:`` line is
+    omitted when ``match_count`` is null. An output line is printed only
+    when ``output`` is a string, including an empty string. That line is
+    a one-line preview, not the full text.
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+    session_id = _search_session_id(payload.get("session_id"))
+    n = _shell_count(payload.get("n", 0))
+    n_ok = _shell_count(payload.get("n_ok", 0))
+    n_failed = _shell_count(payload.get("n_failed", 0))
+    n_unpaired = _shell_count(payload.get("n_unpaired", 0))
+    head = (
+        f"session {session_id}\n"
+        f"search calls={n} ok={n_ok} failed={n_failed} unpaired={n_unpaired}\n"
+    )
+    raw_calls = payload.get("calls")
+    calls = raw_calls if isinstance(raw_calls, list) else []
+    blocks: list[str] = []
+    for item in calls:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status", "")
+        if not isinstance(status, str):
+            status = ""
+        header = (
+            f"step={_shell_step(item.get('step'))} "
+            f"call_id={_shell_call_id(item.get('call_id'))} "
+            f"status={status}"
+        )
+        max_results = _search_max_results(item.get("max_results"))
+        if max_results is not None:
+            header += f" max_results={max_results}"
+        lines = [header]
+        pattern = item.get("pattern")
+        if isinstance(pattern, str):
+            lines.extend(_pytest_text_lines("pattern", pattern))
+        else:
+            lines.append("  pattern: (none)")
+        path = item.get("path")
+        if isinstance(path, str):
+            lines.extend(_pytest_text_lines("path", path))
+        else:
+            lines.append("  path: (none)")
+        glob = item.get("glob")
+        if isinstance(glob, str):
+            lines.extend(_pytest_text_lines("glob", glob))
+        literal = item.get("literal")
+        if isinstance(literal, bool):
+            lines.append("  literal: true" if literal else "  literal: false")
+        result = _search_result_line(item)
+        if result is not None:
+            lines.append(result)
+        output = item.get("output")
+        if isinstance(output, str):
+            preview = _shell_output_preview(output)
+            if preview == "":
+                lines.append("  output:")
+            else:
+                lines.append(f"  output: {preview}")
+        blocks.append("\n".join(lines))
+    if not blocks:
+        return head
+    return head + "\n" + "\n\n".join(blocks) + "\n"
+
+
 def _compare_int(value: Any) -> int:
     """Integer count from a comparison payload. Bools and other types are 0."""
     if isinstance(value, bool) or not isinstance(value, int):

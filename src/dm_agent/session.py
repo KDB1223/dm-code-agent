@@ -990,6 +990,229 @@ def session_pytest(events: list[dict[str, Any]], *, session_id: str = "") -> dic
     }
 
 
+def _unparsed_search() -> dict[str, Any]:
+    """Parsed search fields when the output has no structured header."""
+    return {
+        "match_count": None,
+        "files_searched": None,
+        "truncated": None,
+    }
+
+
+def _parse_search_no_matches(text: str) -> dict[str, Any] | None:
+    """Copy a no-match line, or None when the shape is not exact.
+
+    ``text`` is the whole output after one trailing newline is dropped.
+    It must start with ``No matches for `` and end with `` (N files searched)``
+    where N is one or more ASCII digits. The pattern text in the middle is
+    not inspected, so parentheses inside ``pattern!r`` do not break the
+    parse. Anything else is not this shape.
+    """
+    prefix = "No matches for "
+    ending = " files searched)"
+    if not text.startswith(prefix) or not text.endswith(ending):
+        return None
+    head = text[: -len(ending)]
+    marker = " ("
+    idx = head.rfind(marker)
+    if idx < 0:
+        return None
+    digits = head[idx + len(marker) :]
+    if not _ascii_digits(digits):
+        return None
+    parsed = _unparsed_search()
+    parsed["match_count"] = 0
+    parsed["files_searched"] = int(digits)
+    parsed["truncated"] = False
+    return parsed
+
+
+def _parse_search_matches(line: str) -> dict[str, Any] | None:
+    """Copy a first-line matches header, or None when it is not exact.
+
+    The line is ``{N} match(es)`` or ``{N} match(es) (stopped at max_results={M})``.
+    N and M are ASCII digits only. M is not stored. ``files_searched`` stays
+    null because a matches line does not record it.
+    """
+    plain = " match(es)"
+    if line.endswith(plain):
+        digits = line[: -len(plain)]
+        if not _ascii_digits(digits):
+            return None
+        parsed = _unparsed_search()
+        parsed["match_count"] = int(digits)
+        parsed["truncated"] = False
+        return parsed
+    stopped = " match(es) (stopped at max_results="
+    if not line.endswith(")"):
+        return None
+    idx = line.find(stopped)
+    if idx < 0:
+        return None
+    n_text = line[:idx]
+    m_text = line[idx + len(stopped) : -1]
+    if not _ascii_digits(n_text) or not _ascii_digits(m_text):
+        return None
+    parsed = _unparsed_search()
+    parsed["match_count"] = int(n_text)
+    parsed["truncated"] = True
+    return parsed
+
+
+def _parse_search_output(output: str) -> dict[str, Any]:
+    """Copy a well-formed ``search`` header, or leave every field null.
+
+    A no-match line is the whole output. One trailing newline is dropped
+    and nothing else is stripped. A matches header is the first line only,
+    split on ``\\n``. A later line that looks like a header, a body line
+    such as ``path:lineno: snippet``, a refusal, or a validation error
+    leaves every parsed field null. A recorded 0 stays 0. This does not
+    compile the pattern, walk files, or count body lines.
+    """
+    text = output[:-1] if output.endswith("\n") else output
+    no_match = _parse_search_no_matches(text)
+    if no_match is not None:
+        return no_match
+    first = output.split("\n", 1)[0]
+    matched = _parse_search_matches(first)
+    if matched is not None:
+        return matched
+    return _unparsed_search()
+
+
+def session_search(events: list[dict[str, Any]], *, session_id: str = "") -> dict[str, Any]:
+    """List every logged ``search`` call in log order.
+
+    Only a ``tool_call`` whose ``tool`` is exactly ``search`` is included.
+    ``run_shell``, ``run_pytest``, ``lint_python``, file tools, and any
+    other name are ignored, including ``search `` (trailing space),
+    ``Search``, and ``tool: null``. A ``tool_result`` with no matching
+    call does not invent a row. ``error``, ``final``, and thoughts are
+    ignored.
+
+    Pairing matches ``_tool_result_ok``: the last ``tool_result`` whose
+    ``call_id`` is a non-empty string supplies ``ok`` and ``output``.
+    A later result replaces an earlier one for that id. A result that
+    appears before the call still pairs, because the scan covers the
+    whole log. Two calls that share an id both use that last result.
+
+    ``status`` is ``ok`` when the call id is a non-empty string and that
+    last result has ``ok`` true. ``status`` is ``failed`` when the id is
+    a non-empty string and a paired result exists whose ``ok`` is not
+    true, including numeric 1 and a refusal. ``status`` is ``unpaired``
+    when the id is missing, not a string, or empty, or when no result
+    shares it. There is no fourth status. Words such as ``Refused`` or
+    ``Path not found`` in the output do not override this pairing status.
+
+    ``step`` is the integer step, including 0 and negatives. Bools and
+    other types are null. ``call_id`` is the recorded id when it is a
+    non-empty string, and null otherwise. A whitespace-only id such as
+    ``" "`` is kept. ``pattern``, ``path``, and ``glob`` are the recorded
+    argument strings, including empty or whitespace-only. They are not
+    stripped or rewritten. A missing ``arguments`` object, a non-dict, or
+    a non-string value is null. The tool default path ``.`` is not filled
+    in. ``literal`` is copied only when it is a bool. ``max_results`` is
+    copied only when it is an int and not a bool. Floats, bools, and
+    strings are null. The tool default 50 and the cap of 200 are not
+    filled in.
+
+    ``output`` is the last paired result's ``output`` when that value is
+    a string, including empty, and null otherwise. A later non-string
+    output for the same id makes ``output`` null. An unpaired call has
+    null output.
+
+    When ``output`` is a string, ``match_count``, ``files_searched``, and
+    ``truncated`` come from ``_parse_search_output``. Otherwise those
+    fields are null. A parsed 0 is a real recorded 0. Unknown is null,
+    never 0.
+
+    ``n`` is the number of listed calls. ``n_ok``, ``n_failed``, and
+    ``n_unpaired`` count those pairing statuses and partition ``n``.
+    There is no filter. ``session_id`` is the first non-empty string id
+    in the log, or the provided ``session_id`` when the log has none.
+
+    This reads the events only. It does not execute the search tool,
+    construct the tool registry, call a model, or read or diff the
+    workspace.
+    """
+    result_ok = _tool_result_ok(events)
+    last_output: dict[str, Any] = {}
+    for event in events:
+        if event.get("kind") != "tool_result":
+            continue
+        raw_id = event.get("call_id")
+        if isinstance(raw_id, str) and raw_id:
+            last_output[raw_id] = event.get("output")
+
+    calls: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("kind") != "tool_call":
+            continue
+        if event.get("tool") != "search":
+            continue
+        raw_call_id = event.get("call_id")
+        call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
+        arguments = event.get("arguments")
+        pattern = None
+        path = None
+        glob = None
+        literal = None
+        max_results = None
+        if isinstance(arguments, dict):
+            raw_pattern = arguments.get("pattern")
+            if isinstance(raw_pattern, str):
+                pattern = raw_pattern
+            raw_path = arguments.get("path")
+            if isinstance(raw_path, str):
+                path = raw_path
+            raw_glob = arguments.get("glob")
+            if isinstance(raw_glob, str):
+                glob = raw_glob
+            raw_literal = arguments.get("literal")
+            if isinstance(raw_literal, bool):
+                literal = raw_literal
+            raw_max = arguments.get("max_results")
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool):
+                max_results = raw_max
+        if call_id is not None and call_id in result_ok:
+            status = "ok" if result_ok[call_id] else "failed"
+            output = last_output.get(call_id)
+            if not isinstance(output, str):
+                output = None
+        else:
+            status = "unpaired"
+            output = None
+        parsed = _parse_search_output(output) if isinstance(output, str) else _unparsed_search()
+        calls.append(
+            {
+                "step": _event_step(event),
+                "call_id": call_id,
+                "pattern": pattern,
+                "path": path,
+                "glob": glob,
+                "literal": literal,
+                "max_results": max_results,
+                "status": status,
+                "match_count": parsed["match_count"],
+                "files_searched": parsed["files_searched"],
+                "truncated": parsed["truncated"],
+                "output": output,
+            }
+        )
+
+    n_ok = sum(call["status"] == "ok" for call in calls)
+    n_failed = sum(call["status"] == "failed" for call in calls)
+    n_unpaired = sum(call["status"] == "unpaired" for call in calls)
+    return {
+        "session_id": _first_session_id(events, session_id),
+        "n": len(calls),
+        "n_ok": n_ok,
+        "n_failed": n_failed,
+        "n_unpaired": n_unpaired,
+        "calls": calls,
+    }
+
+
 def _recorded_lines(text: str) -> tuple[list[str], bool]:
     """Split ``text`` on ``\\n`` and report whether it ends with a newline.
 
