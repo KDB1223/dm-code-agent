@@ -9,6 +9,7 @@ from dm_agent.present import (
     format_failures,
     format_files,
     format_inspection,
+    format_lint,
     format_patch,
     format_pytest,
     format_search,
@@ -27,6 +28,7 @@ from dm_agent.session import (
     session_compare,
     session_failures,
     session_files,
+    session_lint,
     session_patch,
     session_pytest,
     session_search,
@@ -4873,3 +4875,859 @@ def test_session_search_empty_events_and_format() -> None:
     assert "result:" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
     assert "matches=0" not in skipped.split("status=\n", 1)[1].split("max_results=2", 1)[0]
     assert "files_searched=0" not in skipped.split("max_results=2", 1)[1].split("c-empty-out", 1)[0]
+
+def _lint_row(
+    step,
+    call_id,
+    path,
+    status,
+    lint_status,
+    files,
+    issues,
+    truncated,
+    output,
+) -> dict:
+    return {
+        "step": step,
+        "call_id": call_id,
+        "path": path,
+        "status": status,
+        "lint_status": lint_status,
+        "files": files,
+        "issues": issues,
+        "truncated": truncated,
+        "output": output,
+    }
+
+
+def test_session_lint_lists_lint_python_calls_in_log_order(tmp_path: Path, monkeypatch) -> None:
+    import ast
+    import os
+
+    import dm_agent.tools.lint_python as lint_mod
+
+    monkeypatch.chdir(tmp_path)
+    real_parse = ast.parse
+    real_walk = os.walk
+
+    def boom(*args, **kwargs):
+        raise AssertionError("session_lint must not run lint_python")
+
+    monkeypatch.setattr(lint_mod, "lint_python", boom)
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+    monkeypatch.setattr(os, "walk", boom)
+    monkeypatch.setattr(ast, "parse", boom)
+
+    note = "note: stopped after 200 files"
+    clean = "status: ok\nfiles: 2\nissues: 0\n"
+    findings = (
+        "status: fail\n"
+        "files: 1\n"
+        "issues: 1\n"
+        "app.py:3:1: bare-except: bare except swallows all exceptions\n"
+        "app.py:4:1: debug-call: breakpoint() or pdb.set_trace() left in source"
+    )
+    empty_tree = (
+        "status: ok\n"
+        "files: 0\n"
+        "issues: 0\n"
+        "No Python files found.\n"
+        + note
+    )
+    truncated = (
+        "status: fail\n"
+        "files: 200\n"
+        "issues: 1\n"
+        f"{note}\n"
+        "pkg/a.py:1:1: syntax-error: invalid syntax"
+    )
+    note_late = (
+        "status: fail\n"
+        "files: 1\n"
+        "issues: 1\n"
+        "app.py:1:1: syntax-error: invalid syntax\n"
+        + note
+    )
+    early = "status: ok\nfiles: 5\nissues: 0"
+    numeric = "status: ok\nfiles: 3\nissues: 0\nnot a bool"
+    dropped_header = (
+        "status: ok\n"
+        "files: 9\n"
+        "issues: 0\n"
+        "FIRST-HEADER-SHOULD-DROP"
+    )
+    kept_then_dropped = (
+        "status: fail\n"
+        "files: 7\n"
+        "issues: 7\n"
+        "kept-then-dropped"
+    )
+    long_output = (
+        "status: fail\n"
+        "files: 1\n"
+        "issues: 1\n"
+        "app.py:1:1: syntax-error: " + ("x" * 130)
+    )
+    shared = "status: ok\nfiles: 8\nissues: 0\nshared-out"
+    none_path_out = "status: ok\nfiles: 1\nissues: 0"
+    header_fail = (
+        "status: fail\n"
+        "files: 1\n"
+        "issues: 3\n"
+        "a.py:1:1: bare-except: msg"
+    )
+    header_ok = "status: ok\nfiles: 4\nissues: 0"
+    token = "status: FAIL\nfiles: 0\nissues: 0"
+    copied = "status: ok \nfiles: 1\nissues: 0"
+    bodycount = (
+        "status: fail\n"
+        "files: 1\n"
+        "issues: 1\n"
+        "files: 99\n"
+        "issues: 99\n"
+        "app.py:1:1: bare-except: bare except swallows all exceptions\n"
+        "app.py:2:1: debug-call: left behind"
+    )
+    zeros = "status: ok\nfiles: 0\nissues: 0"
+    blank = "status: \nfiles: 0\nissues: 0"
+    trunc0 = f"status: ok\nfiles: 0\nissues: 0\n{note}"
+    buried = "report\nstatus: ok\nfiles: 1\nissues: 0\n"
+    malformed = "status: ok\nfiles: 1 file\nissues: 0\n"
+    prose = "bare-except in app.py and status: fail files: 1 issues: 1"
+    refused = "Refused: path is outside the workspace"
+    only_note = note
+    none = (None, None, None, None)
+    events = [
+        {"session_id": "sess-1", "step": 0, "kind": "session_start", "task": "audit"},
+        {"step": 26, "kind": "tool_result", "call_id": "c-early", "ok": True, "output": early},
+        _call(1, "lint_python", "c-ok", {"path": "src/你好.py"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-ok", "ok": True, "output": clean},
+        _call(1, "read_file", "c-read", {"path": "a.py"}),
+        _ok(1, "c-read"),
+        _call(1, "run_shell", "c-shell", {"command": "echo SHOULD-NOT-LIST"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-shell", "ok": True, "output": clean},
+        _call(1, "run_pytest", "c-py", {"path": "tests"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-py", "ok": False, "output": findings},
+        _call(1, "search", "c-search", {"pattern": "SHOULD-NOT-SEARCH", "path": "src"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-search", "ok": True, "output": clean},
+        _call(1, "edit_file", "c-edit", {"path": "a.py", "old": "a", "new": "b"}),
+        _call(1, "write_file", "c-write", {"path": "notes/out.txt", "content": "x"}),
+        _call(2, "lint_python", "c-findings", {"path": "app.py"}),
+        {"step": 2, "kind": "tool_result", "call_id": "c-findings", "ok": False, "output": findings},
+        _call(3, "lint_python", "c-empty-tree", {"path": "empty"}),
+        {"step": 3, "kind": "tool_result", "call_id": "c-empty-tree", "ok": True, "output": empty_tree},
+        _call(4, "lint_python", "c-trunc", {"path": "pkg"}),
+        {"step": 4, "kind": "tool_result", "call_id": "c-trunc", "ok": False, "output": truncated},
+        _call(5, "lint_python", "c-note-late", {"path": "late.py"}),
+        {"step": 5, "kind": "tool_result", "call_id": "c-note-late", "ok": False, "output": note_late},
+        _call(6, "lint_python", "c-refused", {"path": "../secret"}),
+        {"step": 6, "kind": "tool_result", "call_id": "c-refused", "ok": False, "output": refused},
+        _call(7, "lint_python", "c-validate", {"path": 1}),
+        {
+            "step": 7,
+            "kind": "tool_result",
+            "call_id": "c-validate",
+            "ok": False,
+            "output": "path must be a string",
+        },
+        _call(8, "lint_python", "c-notfound", {"path": "missing.py"}),
+        {
+            "step": 8,
+            "kind": "tool_result",
+            "call_id": "c-notfound",
+            "ok": False,
+            "output": "Path not found: missing.py",
+        },
+        _call(9, "lint_python", "c-notpy", {"path": "notes.txt"}),
+        {
+            "step": 9,
+            "kind": "tool_result",
+            "call_id": "c-notpy",
+            "ok": False,
+            "output": "Not a Python file: notes.txt",
+        },
+        _call(10, "lint_python", "c-prose", {"path": "app.py"}),
+        {"step": 10, "kind": "tool_result", "call_id": "c-prose", "ok": False, "output": prose},
+        _call(11, "lint_python", "c-buried", {"path": "buried.py"}),
+        {"step": 11, "kind": "tool_result", "call_id": "c-buried", "ok": True, "output": buried},
+        _call(12, "lint_python", "c-malformed", {"path": "bad.py"}),
+        {"step": 12, "kind": "tool_result", "call_id": "c-malformed", "ok": True, "output": malformed},
+        _call(13, "lint_python", "c-num", {"path": "num.py"}),
+        {"step": 13, "kind": "tool_result", "call_id": "c-num", "ok": 1, "output": numeric},
+        _call(14, "lint_python", "c-flip", {"path": "flip.py"}),
+        {"step": 14, "kind": "tool_result", "call_id": "c-flip", "ok": True, "output": dropped_header},
+        {"step": 14, "kind": "tool_result", "call_id": "c-flip", "ok": False, "output": "second failed"},
+        {"step": 15, "kind": "tool_call", "tool": "lint_python", "arguments": {"path": "pwd.py"}},
+        _call(15, "lint_python", "", {"path": "ls.py"}),
+        {"step": 15, "kind": "tool_result", "call_id": "", "ok": True, "output": "ignored-empty-id"},
+        {
+            "step": 16,
+            "kind": "tool_call",
+            "tool": "lint_python",
+            "call_id": 7,
+            "arguments": {"path": "true.py"},
+        },
+        {
+            "step": 16,
+            "kind": "tool_result",
+            "call_id": 7,
+            "ok": True,
+            "output": "status: ok\nfiles: 1\nissues: 0",
+        },
+        {
+            "step": True,
+            "kind": "tool_call",
+            "tool": "lint_python",
+            "call_id": "c-list",
+            "arguments": ["app.py"],
+        },
+        _call(17, "lint_python", "c-empty", {"path": ""}),
+        {"step": 17, "kind": "tool_result", "call_id": "c-empty", "ok": True, "output": ""},
+        _call(18, "lint_python", "c-space", {"path": "  "}),
+        {"step": 18, "kind": "tool_result", "call_id": "c-space", "ok": True, "output": "ok"},
+        _call(19, "lint_python", "c-bad", {"path": ["app.py"]}),
+        {"step": 19, "kind": "tool_result", "call_id": "c-bad", "ok": False, "output": ["nope"]},
+        {"step": 20, "kind": "tool_call", "tool": "lint_python", "call_id": "c-no-args"},
+        {"step": 20, "kind": "tool_result", "call_id": "c-no-args", "ok": False},
+        _call(21, "lint_python", "c-omit", {}),
+        {"step": 21, "kind": "tool_result", "call_id": "c-omit", "ok": True, "output": "ran"},
+        _call(22, "lint_python", "c-none-path", {"path": None}),
+        {"step": 22, "kind": "tool_result", "call_id": "c-none-path", "ok": True, "output": none_path_out},
+        _call(23, "lint_python", "c-dot", {"path": "."}),
+        {"step": 23, "kind": "tool_result", "call_id": "c-dot", "ok": True, "output": "dot"},
+        _call(24, "lint_python", "c-long", {"path": "a\nb"}),
+        {"step": 24, "kind": "tool_result", "call_id": "c-long", "ok": False, "output": long_output},
+        {
+            "step": 24,
+            "kind": "tool_call",
+            "tool": "lint_python ",
+            "call_id": "c-space-name",
+            "arguments": {"path": "ignored-space"},
+        },
+        {
+            "step": 24,
+            "kind": "tool_call",
+            "tool": "Lint_Python",
+            "call_id": "c-case",
+            "arguments": {"path": "ignored-case"},
+        },
+        {
+            "step": 24,
+            "kind": "tool_call",
+            "tool": None,
+            "call_id": "c-none-tool",
+            "arguments": {"path": "ignored-none"},
+        },
+        {
+            "step": 24,
+            "kind": "tool_result",
+            "tool": "lint_python",
+            "call_id": "c-ghost",
+            "ok": False,
+            "output": "status: ghosted\nfiles: 9\nissues: 9\n",
+        },
+        {"step": 24, "kind": "error", "content": "boom"},
+        {"step": 24, "kind": "final", "content": "done"},
+        {"step": 24, "kind": "thought", "content": "nope"},
+        _call(25, "lint_python", "c-shared", {"path": "first.py"}),
+        _call(25, "lint_python", "c-shared", {"path": "second.py"}),
+        {"step": 25, "kind": "tool_result", "call_id": "c-shared", "ok": True, "output": shared},
+        _call(26, "lint_python", "c-early", {"path": "early.py"}),
+        _call(27, "lint_python", "c-drop", {"path": "drop.py"}),
+        {
+            "step": 27,
+            "kind": "tool_result",
+            "call_id": "c-drop",
+            "ok": False,
+            "output": kept_then_dropped,
+        },
+        {"step": 27, "kind": "tool_result", "call_id": "c-drop", "ok": True, "output": 5},
+        _call(28, "lint_python", " ", {"path": "space.py"}),
+        {"step": 28, "kind": "tool_result", "call_id": " ", "ok": False, "output": "id kept"},
+        _call(29, "lint_python", "c-nl", {"path": "\n"}),
+        _call(0, "lint_python", "c-zero", {"path": "zero.py"}),
+        {"step": 0, "kind": "tool_result", "call_id": "c-zero", "ok": True, "output": "zero"},
+        _call(-1, "lint_python", "c-neg", {"path": "neg.py"}),
+        {"step": -1, "kind": "tool_result", "call_id": "c-neg", "ok": True, "output": "neg"},
+        {
+            "step": 1.5,
+            "kind": "tool_call",
+            "tool": "lint_python",
+            "call_id": "c-float-step",
+            "arguments": {"path": "f.py"},
+        },
+        _call(30, "lint_python", "c-words", {"path": "ghost.py"}),
+        {
+            "step": 30,
+            "kind": "tool_result",
+            "call_id": "c-words",
+            "ok": True,
+            "output": "Path not found: ghost",
+        },
+        _call(31, "lint_python", "c-header-fail", {"path": "mismatch.py"}),
+        {"step": 31, "kind": "tool_result", "call_id": "c-header-fail", "ok": True, "output": header_fail},
+        _call(32, "lint_python", "c-header-ok", {"path": "mismatch-ok.py"}),
+        {"step": 32, "kind": "tool_result", "call_id": "c-header-ok", "ok": False, "output": header_ok},
+        _call(33, "lint_python", "c-token", {"path": "token.py"}),
+        {"step": 33, "kind": "tool_result", "call_id": "c-token", "ok": True, "output": token},
+        _call(34, "lint_python", "c-copy", {"path": "copy.py"}),
+        {"step": 34, "kind": "tool_result", "call_id": "c-copy", "ok": True, "output": copied},
+        _call(35, "lint_python", "c-bodycount", {"path": "body.py"}),
+        {"step": 35, "kind": "tool_result", "call_id": "c-bodycount", "ok": False, "output": bodycount},
+        _call(36, "lint_python", "c-only-note", {"path": "note.py"}),
+        {"step": 36, "kind": "tool_result", "call_id": "c-only-note", "ok": False, "output": only_note},
+        _call(37, "lint_python", "c-zeros", {"path": "zeros.py"}),
+        {"step": 37, "kind": "tool_result", "call_id": "c-zeros", "ok": True, "output": zeros},
+        _call(38, "lint_python", "c-failword", {"path": "word.py"}),
+        {"step": 38, "kind": "tool_result", "call_id": "c-failword", "ok": True, "output": "status: fail"},
+        _call(39, "lint_python", "c-blank", {"path": "blank.py"}),
+        {"step": 39, "kind": "tool_result", "call_id": "c-blank", "ok": True, "output": blank},
+        _call(40, "lint_python", "c-trunc0", {"path": "trunc0"}),
+        {"step": 40, "kind": "tool_result", "call_id": "c-trunc0", "ok": True, "output": trunc0},
+    ]
+    expected_calls = [
+        _lint_row(1, "c-ok", "src/你好.py", "ok", "ok", 2, 0, False, clean),
+        _lint_row(2, "c-findings", "app.py", "failed", "fail", 1, 1, False, findings),
+        _lint_row(3, "c-empty-tree", "empty", "ok", "ok", 0, 0, False, empty_tree),
+        _lint_row(4, "c-trunc", "pkg", "failed", "fail", 200, 1, True, truncated),
+        _lint_row(5, "c-note-late", "late.py", "failed", "fail", 1, 1, False, note_late),
+        _lint_row(6, "c-refused", "../secret", "failed", *none, refused),
+        _lint_row(7, "c-validate", None, "failed", *none, "path must be a string"),
+        _lint_row(8, "c-notfound", "missing.py", "failed", *none, "Path not found: missing.py"),
+        _lint_row(9, "c-notpy", "notes.txt", "failed", *none, "Not a Python file: notes.txt"),
+        _lint_row(10, "c-prose", "app.py", "failed", *none, prose),
+        _lint_row(11, "c-buried", "buried.py", "ok", *none, buried),
+        _lint_row(12, "c-malformed", "bad.py", "ok", *none, malformed),
+        _lint_row(13, "c-num", "num.py", "failed", "ok", 3, 0, False, numeric),
+        _lint_row(14, "c-flip", "flip.py", "failed", *none, "second failed"),
+        _lint_row(15, None, "pwd.py", "unpaired", *none, None),
+        _lint_row(15, None, "ls.py", "unpaired", *none, None),
+        _lint_row(16, None, "true.py", "unpaired", *none, None),
+        _lint_row(None, "c-list", None, "unpaired", *none, None),
+        _lint_row(17, "c-empty", "", "ok", *none, ""),
+        _lint_row(18, "c-space", "  ", "ok", *none, "ok"),
+        _lint_row(19, "c-bad", None, "failed", *none, None),
+        _lint_row(20, "c-no-args", None, "failed", *none, None),
+        _lint_row(21, "c-omit", None, "ok", *none, "ran"),
+        _lint_row(22, "c-none-path", None, "ok", "ok", 1, 0, False, none_path_out),
+        _lint_row(23, "c-dot", ".", "ok", *none, "dot"),
+        _lint_row(24, "c-long", "a\nb", "failed", "fail", 1, 1, False, long_output),
+        _lint_row(25, "c-shared", "first.py", "ok", "ok", 8, 0, False, shared),
+        _lint_row(25, "c-shared", "second.py", "ok", "ok", 8, 0, False, shared),
+        _lint_row(26, "c-early", "early.py", "ok", "ok", 5, 0, False, early),
+        _lint_row(27, "c-drop", "drop.py", "ok", *none, None),
+        _lint_row(28, " ", "space.py", "failed", *none, "id kept"),
+        _lint_row(29, "c-nl", "\n", "unpaired", *none, None),
+        _lint_row(0, "c-zero", "zero.py", "ok", *none, "zero"),
+        _lint_row(-1, "c-neg", "neg.py", "ok", *none, "neg"),
+        _lint_row(None, "c-float-step", "f.py", "unpaired", *none, None),
+        _lint_row(30, "c-words", "ghost.py", "ok", *none, "Path not found: ghost"),
+        _lint_row(31, "c-header-fail", "mismatch.py", "ok", "fail", 1, 3, False, header_fail),
+        _lint_row(32, "c-header-ok", "mismatch-ok.py", "failed", "ok", 4, 0, False, header_ok),
+        _lint_row(33, "c-token", "token.py", "ok", "FAIL", 0, 0, False, token),
+        _lint_row(34, "c-copy", "copy.py", "ok", "ok ", 1, 0, False, copied),
+        _lint_row(35, "c-bodycount", "body.py", "failed", "fail", 1, 1, False, bodycount),
+        _lint_row(36, "c-only-note", "note.py", "failed", *none, only_note),
+        _lint_row(37, "c-zeros", "zeros.py", "ok", "ok", 0, 0, False, zeros),
+        _lint_row(38, "c-failword", "word.py", "ok", *none, "status: fail"),
+        _lint_row(39, "c-blank", "blank.py", "ok", "", 0, 0, False, blank),
+        _lint_row(40, "c-trunc0", "trunc0", "ok", "ok", 0, 0, True, trunc0),
+    ]
+    try:
+        payload = session_lint(events)
+    finally:
+        monkeypatch.setattr(os, "walk", real_walk)
+        monkeypatch.setattr(ast, "parse", real_parse)
+    n_ok = sum(row["status"] == "ok" for row in expected_calls)
+    n_failed = sum(row["status"] == "failed" for row in expected_calls)
+    n_unpaired = sum(row["status"] == "unpaired" for row in expected_calls)
+    assert list(payload) == ["session_id", "n", "n_ok", "n_failed", "n_unpaired", "calls"]
+    assert payload == {
+        "session_id": "sess-1",
+        "n": len(expected_calls),
+        "n_ok": n_ok,
+        "n_failed": n_failed,
+        "n_unpaired": n_unpaired,
+        "calls": expected_calls,
+    }
+    assert payload["n_ok"] + payload["n_failed"] + payload["n_unpaired"] == payload["n"]
+    keys = [
+        "step",
+        "call_id",
+        "path",
+        "status",
+        "lint_status",
+        "files",
+        "issues",
+        "truncated",
+        "output",
+    ]
+    for call in payload["calls"]:
+        assert list(call) == keys
+        assert call["status"] in {"ok", "failed", "unpaired"}
+    paths = [call["path"] for call in payload["calls"]]
+    assert "src/你好.py" in paths
+    assert "" in paths
+    assert "  " in paths
+    assert "a\nb" in paths
+    assert "." in paths
+    assert paths.count(None) >= 1
+    assert "ignored-space" not in paths
+    assert "ignored-case" not in paths
+    assert "ignored-none" not in paths
+    assert "notes/out.txt" not in paths
+    assert "SHOULD-NOT-LIST" not in paths
+    ids = [call["call_id"] for call in payload["calls"]]
+    assert "c-shell" not in ids
+    assert "c-py" not in ids
+    assert "c-search" not in ids
+    assert "c-read" not in ids
+    assert "c-ghost" not in ids
+    assert "c-space-name" not in ids
+    assert "c-case" not in ids
+    outputs = [call["output"] for call in payload["calls"]]
+    joined = "".join(item or "" for item in outputs)
+    assert "FIRST-HEADER-SHOULD-DROP" not in joined
+    assert "kept-then-dropped" not in joined
+    assert "ignored-empty-id" not in joined
+    assert "ghosted" not in joined
+    assert "SHOULD-NOT-LIST" not in joined
+    assert findings in outputs
+    findings_row = next(call for call in payload["calls"] if call["call_id"] == "c-findings")
+    assert findings_row["status"] == "failed"
+    assert findings_row["lint_status"] == "fail"
+    assert findings_row["files"] == 1
+    assert findings_row["issues"] == 1
+    assert findings_row["output"].count("bare-except") == 1
+    assert findings_row["output"].count("debug-call") == 1
+    body = next(call for call in payload["calls"] if call["call_id"] == "c-bodycount")
+    assert body["files"] == 1
+    assert body["issues"] == 1
+    assert body["truncated"] is False
+    assert "files: 99" in body["output"]
+    buried_row = next(call for call in payload["calls"] if call["call_id"] == "c-buried")
+    assert buried_row["status"] == "ok"
+    assert buried_row["lint_status"] is None
+    assert buried_row["files"] is None
+    assert buried_row["issues"] is None
+    assert buried_row["truncated"] is None
+    prose_row = next(call for call in payload["calls"] if call["call_id"] == "c-prose")
+    assert prose_row["status"] == "failed"
+    assert prose_row["lint_status"] is None
+    assert prose_row["files"] is None
+    assert "bare-except" in prose_row["output"]
+    words = next(call for call in payload["calls"] if call["call_id"] == "c-words")
+    assert words["status"] == "ok"
+    assert words["lint_status"] is None
+    assert "Path not found" in words["output"]
+    header_fail_row = next(call for call in payload["calls"] if call["call_id"] == "c-header-fail")
+    assert header_fail_row["status"] == "ok"
+    assert header_fail_row["lint_status"] == "fail"
+    header_ok_row = next(call for call in payload["calls"] if call["call_id"] == "c-header-ok")
+    assert header_ok_row["status"] == "failed"
+    assert header_ok_row["lint_status"] == "ok"
+    assert header_ok_row["files"] == 4
+    assert header_ok_row["issues"] == 0
+    zeros_row = next(call for call in payload["calls"] if call["call_id"] == "c-zeros")
+    assert zeros_row["files"] == 0
+    assert zeros_row["issues"] == 0
+    assert zeros_row["truncated"] is False
+    empty_tree_row = next(call for call in payload["calls"] if call["call_id"] == "c-empty-tree")
+    assert empty_tree_row["files"] == 0
+    assert empty_tree_row["issues"] == 0
+    assert empty_tree_row["truncated"] is False
+    assert "No Python files found." in empty_tree_row["output"]
+    trunc_row = next(call for call in payload["calls"] if call["call_id"] == "c-trunc")
+    assert trunc_row["truncated"] is True
+    assert trunc_row["files"] == 200
+    assert trunc_row["issues"] == 1
+    late_row = next(call for call in payload["calls"] if call["call_id"] == "c-note-late")
+    assert late_row["truncated"] is False
+    assert note in late_row["output"]
+    trunc0_row = next(call for call in payload["calls"] if call["call_id"] == "c-trunc0")
+    assert trunc0_row["files"] == 0
+    assert trunc0_row["issues"] == 0
+    assert trunc0_row["truncated"] is True
+    omit_row = next(call for call in payload["calls"] if call["call_id"] == "c-omit")
+    assert omit_row["path"] is None
+    none_path_row = next(call for call in payload["calls"] if call["call_id"] == "c-none-path")
+    assert none_path_row["path"] is None
+    assert none_path_row["lint_status"] == "ok"
+    dot_row = next(call for call in payload["calls"] if call["call_id"] == "c-dot")
+    assert dot_row["path"] == "."
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-empty")["path"] == ""
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-empty")["output"] == ""
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-space")["path"] == "  "
+    assert next(call for call in payload["calls"] if call["call_id"] == " ")["call_id"] == " "
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-copy")["lint_status"] == "ok "
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-token")["lint_status"] == "FAIL"
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-blank")["lint_status"] == ""
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-failword")["status"] == "ok"
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-failword")["lint_status"] is None
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-drop")["output"] is None
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-num")["status"] == "failed"
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-num")["files"] == 3
+    validate = next(call for call in payload["calls"] if call["call_id"] == "c-validate")
+    assert validate["path"] is None
+    assert validate["output"] == "path must be a string"
+    assert validate["files"] is None
+    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "app.py").exists()
+    assert not (tmp_path / "notes").exists()
+
+    text = format_lint(payload)
+    assert text.startswith(
+        f"session sess-1\nlint calls={payload['n']} ok={payload['n_ok']} "
+        f"failed={payload['n_failed']} unpaired={payload['n_unpaired']}\n"
+    )
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+
+    def block(call_id: str) -> str:
+        marker = f"call_id={call_id} "
+        start = text.index(marker)
+        line_start = text.rfind("\n", 0, start) + 1
+        rest = text[line_start:]
+        end = rest.find("\n\n")
+        if end == -1:
+            return rest[:-1] if rest.endswith("\n") else rest
+        return rest[:end]
+
+    assert block("c-ok") == (
+        "step=1 call_id=c-ok status=ok\n"
+        "  path: src/你好.py\n"
+        "  result: ok files=2 issues=0 truncated=false\n"
+        "  output: status: ok files: 2 issues: 0"
+    )
+    assert block("c-findings") == (
+        "step=2 call_id=c-findings status=failed\n"
+        "  path: app.py\n"
+        "  result: fail files=1 issues=1 truncated=false\n"
+        "  output: status: fail files: 1 issues: 1 "
+        "app.py:3:1: bare-except: bare except swallows all exceptions "
+        "app.py:4:1: debug-call: ..."
+    )
+    assert block("c-empty-tree") == (
+        "step=3 call_id=c-empty-tree status=ok\n"
+        "  path: empty\n"
+        "  result: ok files=0 issues=0 truncated=false\n"
+        "  output: status: ok files: 0 issues: 0 No Python files found. "
+        "note: stopped after 200 files"
+    )
+    assert block("c-trunc") == (
+        "step=4 call_id=c-trunc status=failed\n"
+        "  path: pkg\n"
+        "  result: fail files=200 issues=1 truncated=true\n"
+        "  output: status: fail files: 200 issues: 1 note: stopped after 200 files "
+        "pkg/a.py:1:1: syntax-error: invalid syntax"
+    )
+    assert "result:" not in block("c-buried")
+    assert "result:" not in block("c-refused")
+    assert "result:" not in block("c-validate")
+    assert block("c-validate") == (
+        "step=7 call_id=c-validate status=failed\n"
+        "  path: (none)\n"
+        "  output: path must be a string"
+    )
+    assert block("c-notpy") == (
+        "step=9 call_id=c-notpy status=failed\n"
+        "  path: notes.txt\n"
+        "  output: Not a Python file: notes.txt"
+    )
+    long_preview = (
+        "status: fail files: 1 issues: 1 app.py:1:1: syntax-error: " + ("x" * 59) + "..."
+    )
+    assert block("c-long") == (
+        "step=24 call_id=c-long status=failed\n"
+        "  path:\n"
+        "    a\n"
+        "    b\n"
+        "  result: fail files=1 issues=1 truncated=false\n"
+        f"  output: {long_preview}"
+    )
+    assert long_output not in text
+    assert ("x" * 60) not in text
+    assert block("c-none-path") == (
+        "step=22 call_id=c-none-path status=ok\n"
+        "  path: (none)\n"
+        "  result: ok files=1 issues=0 truncated=false\n"
+        "  output: status: ok files: 1 issues: 0"
+    )
+    assert block("c-omit") == (
+        "step=21 call_id=c-omit status=ok\n"
+        "  path: (none)\n"
+        "  output: ran"
+    )
+    assert block("c-empty") == "step=17 call_id=c-empty status=ok\n  path: \n  output:"
+    assert block("c-nl") == "step=29 call_id=c-nl status=unpaired\n  path:\n    \n    "
+    assert block("c-list") == "step=? call_id=c-list status=unpaired\n  path: (none)"
+    assert block("c-zero") == "step=0 call_id=c-zero status=ok\n  path: zero.py\n  output: zero"
+    assert block("c-neg") == "step=-1 call_id=c-neg status=ok\n  path: neg.py\n  output: neg"
+    assert block("c-header-fail") == (
+        "step=31 call_id=c-header-fail status=ok\n"
+        "  path: mismatch.py\n"
+        "  result: fail files=1 issues=3 truncated=false\n"
+        "  output: status: fail files: 1 issues: 3 a.py:1:1: bare-except: msg"
+    )
+    assert block("c-trunc0") == (
+        "step=40 call_id=c-trunc0 status=ok\n"
+        "  path: trunc0\n"
+        "  result: ok files=0 issues=0 truncated=true\n"
+        "  output: status: ok files: 0 issues: 0 note: stopped after 200 files"
+    )
+    assert block("c-blank") == (
+        "step=39 call_id=c-blank status=ok\n"
+        "  path: blank.py\n"
+        "  result:  files=0 issues=0 truncated=false\n"
+        "  output: status:  files: 0 issues: 0"
+    )
+    assert (
+        "step=28 call_id=  status=failed\n"
+        "  path: space.py\n"
+        "  output: id kept"
+    ) in text
+    assert "SHOULD-NOT-LIST" not in text
+    assert "SHOULD-NOT-SEARCH" not in text
+    assert "ghosted" not in text
+    assert "ignored-space" not in text
+    assert "FIRST-HEADER-SHOULD-DROP" not in text
+    assert "你好" in text
+    assert "truncated=true" in text
+    assert "truncated=false" in text
+    assert "result: fail files=1 issues=1 truncated=false" in text
+
+
+def test_session_lint_empty_events_and_format() -> None:
+    assert session_lint([]) == {
+        "session_id": "",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_lint(session_lint([])) == (
+        "session (unknown)\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_lint({"session_id": "s", "calls": []}) == (
+        "session s\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_lint({"session_id": "s", "calls": None}) == (
+        "session s\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_lint({}) == "session (unknown)\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    assert format_lint({"session_id": ""}) == (
+        "session (unknown)\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_lint({"session_id": 12}) == (
+        "session (unknown)\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_lint(None) == (  # type: ignore[arg-type]
+        "session (unknown)\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    fallback = session_lint(
+        [{"kind": "final", "step": 1, "content": "done"}],
+        session_id="from-stem",
+    )
+    assert fallback == {
+        "session_id": "from-stem",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_lint(fallback) == (
+        "session from-stem\nlint calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    logged = session_lint(
+        [
+            {
+                "session_id": "",
+                "kind": "tool_call",
+                "tool": "lint_python",
+                "call_id": "c",
+                "arguments": {"path": "你好.py"},
+            },
+            {"session_id": "later", "kind": "final", "step": 2, "content": "done"},
+        ],
+        session_id="from-stem",
+    )
+    assert logged["session_id"] == "later"
+    assert logged["n"] == 1
+    assert logged["n_unpaired"] == 1
+    assert logged["calls"] == [
+        _lint_row(None, "c", "你好.py", "unpaired", None, None, None, None, None)
+    ]
+    exact = "y" * 120
+    over = "y" * 121
+    spaced = "   \n  "
+    skipped = format_lint(
+        {
+            "session_id": "s",
+            "n": True,
+            "n_ok": "1",
+            "n_failed": None,
+            "n_unpaired": 1.5,
+            "calls": [
+                None,
+                "lint_python",
+                {
+                    "step": None,
+                    "call_id": None,
+                    "path": None,
+                    "status": None,
+                    "lint_status": None,
+                    "files": 0,
+                    "issues": 0,
+                    "truncated": False,
+                    "output": None,
+                },
+                {
+                    "step": 1,
+                    "call_id": "",
+                    "path": "src/a.py",
+                    "status": "ok",
+                    "lint_status": None,
+                    "files": 0,
+                    "issues": 0,
+                    "truncated": False,
+                    "output": "hi\nthere",
+                },
+                {
+                    "step": 2,
+                    "call_id": "c-empty-out",
+                    "path": "",
+                    "status": "ok",
+                    "lint_status": "ok",
+                    "files": 0,
+                    "issues": 0,
+                    "truncated": False,
+                    "output": "",
+                },
+                {
+                    "step": 3,
+                    "call_id": "c-exact",
+                    "path": "tests/exact.py",
+                    "status": "failed",
+                    "lint_status": "fail",
+                    "files": 1,
+                    "issues": 2,
+                    "truncated": True,
+                    "output": exact + "\n",
+                },
+                {
+                    "step": 4,
+                    "call_id": "c-over",
+                    "path": "a\n\nb",
+                    "status": "failed",
+                    "lint_status": "fail",
+                    "files": True,
+                    "issues": 1,
+                    "truncated": "false",
+                    "output": over,
+                },
+                {
+                    "step": 5,
+                    "call_id": "c-spaces",
+                    "path": "  tests  ",
+                    "status": "ok",
+                    "lint_status": "",
+                    "files": 0,
+                    "issues": 0,
+                    "truncated": False,
+                    "output": spaced,
+                },
+                {
+                    "step": 6,
+                    "call_id": "c-plain",
+                    "path": "p",
+                    "status": "ok",
+                    "lint_status": 3,
+                    "files": 1,
+                    "issues": 1,
+                    "truncated": True,
+                    "output": 5,
+                },
+                {
+                    "step": -1,
+                    "call_id": "c-trunc-false",
+                    "path": "dir",
+                    "status": "unpaired",
+                    "lint_status": "ok",
+                    "files": 2,
+                    "issues": 0,
+                    "truncated": False,
+                    "output": None,
+                },
+                {
+                    "step": 7,
+                    "call_id": " ",
+                    "path": "\n",
+                    "status": "",
+                    "lint_status": "fail",
+                    "files": 0,
+                    "issues": 1,
+                    "truncated": True,
+                    "output": "你好",
+                },
+            ],
+        }
+    )
+    assert skipped == (
+        "session s\n"
+        "lint calls=0 ok=0 failed=0 unpaired=0\n"
+        "\n"
+        "step=? call_id=(none) status=\n"
+        "  path: (none)\n"
+        "\n"
+        "step=1 call_id=(none) status=ok\n"
+        "  path: src/a.py\n"
+        "  output: hi there\n"
+        "\n"
+        "step=2 call_id=c-empty-out status=ok\n"
+        "  path: \n"
+        "  result: ok files=0 issues=0 truncated=false\n"
+        "  output:\n"
+        "\n"
+        "step=3 call_id=c-exact status=failed\n"
+        "  path: tests/exact.py\n"
+        "  result: fail files=1 issues=2 truncated=true\n"
+        f"  output: {exact}\n"
+        "\n"
+        "step=4 call_id=c-over status=failed\n"
+        "  path:\n"
+        "    a\n"
+        "    \n"
+        "    b\n"
+        "  result: fail issues=1\n"
+        f"  output: {'y' * 117}...\n"
+        "\n"
+        "step=5 call_id=c-spaces status=ok\n"
+        "  path:   tests  \n"
+        "  result:  files=0 issues=0 truncated=false\n"
+        "  output:       \n"
+        "\n"
+        "step=6 call_id=c-plain status=ok\n"
+        "  path: p\n"
+        "\n"
+        "step=-1 call_id=c-trunc-false status=unpaired\n"
+        "  path: dir\n"
+        "  result: ok files=2 issues=0 truncated=false\n"
+        "\n"
+        "step=7 call_id=  status=\n"
+        "  path:\n"
+        "    \n"
+        "    \n"
+        "  result: fail files=0 issues=1 truncated=true\n"
+        "  output: 你好\n"
+    )
+    over_block = skipped.split("call_id=c-over", 1)[1].split("call_id=c-spaces", 1)[0]
+    assert f"{'y' * 117}..." in over_block
+    assert "y" * 118 not in over_block
+    assert "result:" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+    assert "files=0" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+    assert "result:" not in skipped.split("call_id=c-plain", 1)[1].split("call_id=c-trunc-false", 1)[0]
+    assert "truncated=true" in skipped
+    assert "truncated=false" in skipped

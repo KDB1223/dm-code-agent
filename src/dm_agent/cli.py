@@ -18,6 +18,7 @@ from dm_agent.present import (
     format_failures,
     format_files,
     format_inspection,
+    format_lint,
     format_patch,
     format_pytest,
     format_search,
@@ -36,6 +37,7 @@ from dm_agent.session import (
     session_compare,
     session_failures,
     session_files,
+    session_lint,
     session_patch,
     session_pytest,
     session_search,
@@ -217,6 +219,20 @@ def build_parser() -> argparse.ArgumentParser:
     search_cmd.add_argument("session_id", help="Session id or a unique prefix.")
     search_cmd.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
     search_cmd.set_defaults(handler=cmd_search)
+
+    lint_help = (
+        "List every lint_python call recorded in the log, including successes and failures. "
+        "Tools are not executed and the model is not called."
+    )
+    lint_cmd = session_sub.add_parser(
+        "lint",
+        parents=[common],
+        help=lint_help,
+        description=lint_help,
+    )
+    lint_cmd.add_argument("session_id", help="Session id or a unique prefix.")
+    lint_cmd.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
+    lint_cmd.set_defaults(handler=cmd_lint)
 
     compare = session_sub.add_parser(
         "compare",
@@ -451,6 +467,18 @@ def cmd_search(args: argparse.Namespace) -> int:
         return 0
     print(f"file {path}")
     sys.stdout.write(format_search(payload))
+    return 0
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    """Print lint_python calls recorded in the log. Tools are not executed and the model is not called."""
+    path = _session_path(args)
+    payload = session_lint(load_events(path), session_id=path.stem)
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(f"file {path}")
+    sys.stdout.write(format_lint(payload))
     return 0
 
 

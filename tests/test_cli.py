@@ -11,6 +11,7 @@ from dm_agent.present import (
     format_compare,
     format_failures,
     format_files,
+    format_lint,
     format_patch,
     format_pytest,
     format_search,
@@ -25,6 +26,7 @@ from dm_agent.session import (
     session_compare,
     session_failures,
     session_files,
+    session_lint,
     session_patch,
     session_pytest,
     session_search,
@@ -649,7 +651,7 @@ def test_sessions_help_lists_failures(capsys) -> None:
     assert caught.value.code == 0
     help_text = capsys.readouterr().out
     assert (
-        "{list,show,stats,changes,patch,files,tools,failures,timing,shell,pytest,search,compare,replay,html}"
+        "{list,show,stats,changes,patch,files,tools,failures,timing,shell,pytest,search,lint,compare,replay,html}"
         in help_text
     )
     assert "Tools are not executed and the model is not called." in " ".join(help_text.split())
@@ -2149,3 +2151,454 @@ def test_ambiguous_session_id(monkeypatch, tmp_path: Path, capsys) -> None:
         )
     assert main(["sessions", "show", "20260101T000000Z-aaa", "--workspace", str(tmp_path)]) == 1
     assert "ambiguous" in capsys.readouterr().err
+
+def test_sessions_help_lists_lint(capsys) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["sessions", "--help"])
+    assert caught.value.code == 0
+    parent = capsys.readouterr().out
+    folded = " ".join(parent.split())
+    assert "lint" in parent
+    assert "lint_python" in folded
+    assert "Tools are not executed and the model is not called." in folded
+    assert "List every lint_python call recorded in the log, including successes and failures." in folded
+
+    with pytest.raises(SystemExit) as lint_help:
+        main(["sessions", "lint", "--help"])
+    assert lint_help.value.code == 0
+    text = capsys.readouterr().out
+    folded = " ".join(text.split())
+    assert "Tools are not executed and the model is not called." in folded
+    assert "lint_python" in folded
+    assert "List every lint_python call recorded in the log, including successes and failures." in folded
+    assert "--json" in text
+    assert "--workspace" in text
+    assert "--config" in text
+    assert "--log-dir" in text
+
+    with pytest.raises(SystemExit) as bare:
+        main(["sessions"])
+    assert bare.value.code == 0
+    assert "lint" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as choice:
+        main(["sessions", "help"])
+    assert choice.value.code == 2
+    assert "lint" in capsys.readouterr().err
+
+
+def test_lint_json_is_offline_and_matches_helper(monkeypatch, tmp_path: Path, capsys) -> None:
+    import ast
+    import os
+
+    import dm_agent.tools.lint_python as lint_mod
+
+    _isolate(monkeypatch, tmp_path)
+    log = _sample_log(tmp_path)
+    clean = "status: ok\nfiles: 1\nissues: 0\n"
+    findings = (
+        "status: fail\n"
+        "files: 1\n"
+        "issues: 2\n"
+        "app.py:3:1: bare-except: bare except swallows all exceptions\n"
+        "app.py:4:1: debug-call: breakpoint() or pdb.set_trace() left in source"
+    )
+    log.append(
+        kind="tool_call",
+        step=3,
+        tool="lint_python",
+        call_id="c-ok",
+        arguments={"path": "src/你好.py"},
+    )
+    log.append(
+        kind="tool_result",
+        step=3,
+        tool="lint_python",
+        call_id="c-ok",
+        ok=True,
+        output=clean,
+    )
+    log.append(
+        kind="tool_call",
+        step=4,
+        tool="lint_python",
+        call_id="c-bad",
+        arguments={"path": "notes.txt"},
+    )
+    log.append(
+        kind="tool_result",
+        step=4,
+        tool="lint_python",
+        call_id="c-bad",
+        ok=False,
+        output="path must be a string",
+    )
+    log.append(
+        kind="tool_call",
+        step=5,
+        tool="lint_python",
+        call_id="c-findings",
+        arguments={"path": "app.py"},
+    )
+    log.append(
+        kind="tool_result",
+        step=5,
+        tool="lint_python",
+        call_id="c-findings",
+        ok=False,
+        output=findings,
+    )
+    log.append(
+        kind="tool_call",
+        step=6,
+        tool="run_pytest",
+        call_id="c-py",
+        arguments={"path": "tests"},
+    )
+    log.append(
+        kind="tool_result",
+        step=6,
+        tool="run_pytest",
+        call_id="c-py",
+        ok=False,
+        output="status: fail\nfiles: 9\nissues: 9\nSHOULD-NOT-LIST",
+    )
+    log.append(
+        kind="tool_call",
+        step=7,
+        tool="run_shell",
+        call_id="c-shell",
+        arguments={"command": "echo SHOULD-NOT-LIST"},
+    )
+    log.append(
+        kind="tool_result",
+        step=7,
+        tool="run_shell",
+        call_id="c-shell",
+        ok=True,
+        output=clean,
+    )
+    log.append(
+        kind="tool_call",
+        step=8,
+        tool="search",
+        call_id="c-search",
+        arguments={"pattern": "SHOULD-NOT-SEARCH"},
+    )
+    log.append(
+        kind="tool_result",
+        step=8,
+        tool="search",
+        call_id="c-search",
+        ok=True,
+        output=clean,
+    )
+    log.append(
+        kind="tool_call",
+        step=9,
+        tool="lint_python ",
+        call_id="c-space-name",
+        arguments={"path": "ignored-space"},
+    )
+    log.append(
+        kind="tool_call",
+        step=9,
+        tool="Lint_Python",
+        call_id="c-case",
+        arguments={"path": "ignored-case"},
+    )
+    log.append(
+        kind="tool_call",
+        step=9,
+        tool=None,
+        call_id="c-none-tool",
+        arguments={"path": "ignored-none"},
+    )
+    log.append(
+        kind="tool_call",
+        step=10,
+        tool="lint_python",
+        call_id="c-open",
+        arguments={"path": "open.py"},
+    )
+
+    real_parse = ast.parse
+    real_walk = os.walk
+
+    def boom(*args, **kwargs):
+        raise AssertionError("lint inventory must not run lint_python or call the model")
+
+    def _lint_frame() -> bool:
+        import traceback
+
+        for frame in traceback.extract_stack():
+            path = frame.filename.replace("\\", "/")
+            if path.endswith("dm_agent/tools/lint_python.py"):
+                return True
+            if frame.name in {"session_lint", "_parse_lint_header", "cmd_lint"}:
+                return True
+        return False
+
+    def guarded_parse(*args, **kwargs):
+        if _lint_frame():
+            raise AssertionError("lint inventory must not parse Python")
+        return real_parse(*args, **kwargs)
+
+    def guarded_walk(*args, **kwargs):
+        if _lint_frame():
+            raise AssertionError("lint inventory must not walk the filesystem")
+        return real_walk(*args, **kwargs)
+
+    monkeypatch.setattr(lint_mod, "lint_python", boom)
+    monkeypatch.setattr(ast, "parse", guarded_parse)
+    monkeypatch.setattr(os, "walk", guarded_walk)
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+    monkeypatch.setattr("dm_agent.cli.build_registry", boom)
+    monkeypatch.setattr("dm_agent.cli.Agent", boom)
+    monkeypatch.setattr("dm_agent.cli.OpenAICompatibleLLM", boom)
+
+    try:
+        assert main(["sessions", "lint", log.session_id[:12], "--workspace", str(tmp_path), "--json"]) == 0
+        first = capsys.readouterr().out
+        assert main(["sessions", "lint", log.session_id, "--workspace", str(tmp_path), "--json"]) == 0
+        second = capsys.readouterr().out
+        assert main(["sessions", "lint", log.session_id, "--workspace", str(tmp_path)]) == 0
+        text = capsys.readouterr().out
+        empty = log.path.parent / "20261108T100800Z-empty.jsonl"
+        empty.write_text("", encoding="utf-8")
+        assert main(["sessions", "lint", empty.stem, "--workspace", str(tmp_path), "--json"]) == 0
+        empty_out = capsys.readouterr().out
+        assert main(["sessions", "lint", empty.stem, "--workspace", str(tmp_path)]) == 0
+        empty_text = capsys.readouterr().out
+        other = SessionLog.create(log.path.parent)
+        other.append(
+            kind="tool_call",
+            step=1,
+            tool="run_pytest",
+            call_id="c-only-pytest",
+            arguments={"path": "tests"},
+        )
+        other.append(
+            kind="tool_result",
+            step=1,
+            tool="run_pytest",
+            call_id="c-only-pytest",
+            ok=False,
+            output="failed",
+        )
+        other.append(
+            kind="tool_call",
+            step=2,
+            tool="run_shell",
+            call_id="c-only-shell",
+            arguments={"command": "true"},
+        )
+        other.append(
+            kind="tool_result",
+            step=2,
+            tool="run_shell",
+            call_id="c-only-shell",
+            ok=False,
+            output="failed",
+        )
+        other.append(
+            kind="tool_call",
+            step=3,
+            tool="search",
+            call_id="c-only-search",
+            arguments={"pattern": "x"},
+        )
+        assert main(["sessions", "lint", other.session_id, "--workspace", str(tmp_path), "--json"]) == 0
+        other_out = capsys.readouterr().out
+        custom = tmp_path / "custom-logs"
+        custom_log = SessionLog.create(custom)
+        custom_log.append(
+            kind="tool_call",
+            step=1,
+            tool="lint_python",
+            call_id="c-custom",
+            arguments={"path": "src"},
+        )
+        custom_log.append(
+            kind="tool_result",
+            step=1,
+            tool="lint_python",
+            call_id="c-custom",
+            ok=False,
+            output="Path not found: src",
+        )
+        assert (
+            main(
+                [
+                    "sessions",
+                    "lint",
+                    custom_log.session_id,
+                    "--workspace",
+                    str(tmp_path),
+                    "--log-dir",
+                    str(custom),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        custom_out = capsys.readouterr().out
+    finally:
+        monkeypatch.setattr(os, "walk", real_walk)
+        monkeypatch.setattr(ast, "parse", real_parse)
+
+    assert first == second
+    expected = session_lint(load_events(log.path), session_id=log.session_id)
+    assert first == json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+    payload = json.loads(first)
+    assert payload["session_id"] == log.session_id
+    assert payload["n"] == 4
+    assert payload["n_ok"] == 1
+    assert payload["n_failed"] == 2
+    assert payload["n_unpaired"] == 1
+    assert [item["call_id"] for item in payload["calls"]] == ["c-ok", "c-bad", "c-findings", "c-open"]
+    assert payload["calls"][0]["path"] == "src/你好.py"
+    assert payload["calls"][0]["status"] == "ok"
+    assert payload["calls"][0]["lint_status"] == "ok"
+    assert payload["calls"][0]["files"] == 1
+    assert payload["calls"][0]["issues"] == 0
+    assert payload["calls"][0]["truncated"] is False
+    assert payload["calls"][0]["output"] == clean
+    assert "你好" in payload["calls"][0]["path"]
+    assert payload["calls"][1]["status"] == "failed"
+    assert payload["calls"][1]["path"] == "notes.txt"
+    assert payload["calls"][1]["output"] == "path must be a string"
+    assert payload["calls"][1]["lint_status"] is None
+    assert payload["calls"][1]["files"] is None
+    assert payload["calls"][1]["issues"] is None
+    assert payload["calls"][1]["truncated"] is None
+    assert payload["calls"][2]["status"] == "failed"
+    assert payload["calls"][2]["lint_status"] == "fail"
+    assert payload["calls"][2]["files"] == 1
+    assert payload["calls"][2]["issues"] == 2
+    assert payload["calls"][2]["truncated"] is False
+    assert payload["calls"][2]["output"] == findings
+    assert payload["calls"][3]["status"] == "unpaired"
+    assert payload["calls"][3]["path"] == "open.py"
+    assert payload["calls"][3]["output"] is None
+    assert payload["calls"][3]["lint_status"] is None
+    assert "c1" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-py" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-shell" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-search" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-space-name" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-case" not in [item["call_id"] for item in payload["calls"]]
+    assert "SHOULD-NOT-LIST" not in first
+    assert "SHOULD-NOT-SEARCH" not in first
+    assert "ignored-space" not in first
+    assert "你好" in first
+    assert "\\u" not in first
+    assert not (tmp_path / "a.py").exists()
+    assert not (tmp_path / "src").exists()
+    assert not (tmp_path / "app.py").exists()
+
+    assert text == f"file {log.path}\n" + format_lint(expected)
+    assert "lint calls=4 ok=1 failed=2 unpaired=1" in text
+    assert "src/你好.py" in text
+    assert "status=failed" in text
+    assert "path must be a string" in text
+    assert "result: ok files=1 issues=0 truncated=false" in text
+    assert "result: fail files=1 issues=2 truncated=false" in text
+
+    empty_payload = json.loads(empty_out)
+    assert empty_payload["session_id"] == empty.stem
+    assert empty_payload["n"] == 0
+    assert empty_payload["n_ok"] == 0
+    assert empty_payload["n_failed"] == 0
+    assert empty_payload["n_unpaired"] == 0
+    assert empty_payload["calls"] == []
+    assert "lint calls=0 ok=0 failed=0 unpaired=0" in empty_text
+
+    other_payload = json.loads(other_out)
+    assert other_payload["n"] == 0
+    assert other_payload["calls"] == []
+
+    custom_payload = json.loads(custom_out)
+    assert custom_payload["n"] == 1
+    assert custom_payload["n_failed"] == 1
+    assert custom_payload["calls"][0]["path"] == "src"
+    assert custom_payload["calls"][0]["status"] == "failed"
+    assert custom_payload["calls"][0]["lint_status"] is None
+    assert custom_payload["calls"][0]["files"] is None
+    assert custom_payload["calls"][0]["issues"] is None
+    assert custom_payload["calls"][0]["truncated"] is None
+    assert custom_payload["calls"][0]["output"] == "Path not found: src"
+
+
+def test_lint_errors_match_sibling_commands(monkeypatch, tmp_path: Path, capsys) -> None:
+    _isolate(monkeypatch, tmp_path)
+
+    assert main(["sessions", "lint", "missing", "--workspace", str(tmp_path)]) == 1
+    lint_err = capsys.readouterr().err
+    assert main(["sessions", "stats", "missing", "--workspace", str(tmp_path)]) == 1
+    assert lint_err == capsys.readouterr().err
+    assert lint_err == "error: session not found: missing\n"
+
+    log_dir = tmp_path / ".dm-agent" / "sessions"
+    log_dir.mkdir(parents=True)
+    for suffix in ("aaa111", "aaa222"):
+        path = log_dir / f"20260101T000000Z-{suffix}.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "ts": "2026-01-01T00:00:00.000Z",
+                    "session_id": path.stem,
+                    "seq": 1,
+                    "step": 0,
+                    "kind": "session_start",
+                    "task": suffix,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    assert main(["sessions", "lint", "20260101T000000Z-aaa", "--workspace", str(tmp_path)]) == 1
+    lint_err = capsys.readouterr().err
+    assert main(["sessions", "show", "20260101T000000Z-aaa", "--workspace", str(tmp_path)]) == 1
+    assert lint_err == capsys.readouterr().err
+    assert "ambiguous" in lint_err
+
+    assert main(["sessions", "lint", "bad/id", "--workspace", str(tmp_path)]) == 1
+    lint_err = capsys.readouterr().err
+    assert main(["sessions", "stats", "bad/id", "--workspace", str(tmp_path)]) == 1
+    assert lint_err == capsys.readouterr().err
+    assert "invalid session id" in lint_err
+
+    assert main(["sessions", "lint", ".hidden", "--workspace", str(tmp_path)]) == 1
+    lint_err = capsys.readouterr().err
+    assert main(["sessions", "files", ".hidden", "--workspace", str(tmp_path)]) == 1
+    assert lint_err == capsys.readouterr().err
+
+    missing_cfg = tmp_path / "missing.toml"
+    assert (
+        main(
+            [
+                "sessions",
+                "lint",
+                "missing",
+                "--config",
+                str(missing_cfg),
+                "--workspace",
+                str(tmp_path),
+            ]
+        )
+        == 2
+    )
+    assert "not found" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as lint_exit:
+        main(["sessions", "lint", "--workspace", str(tmp_path)])
+    lint_err = capsys.readouterr().err
+    with pytest.raises(SystemExit) as stats_exit:
+        main(["sessions", "stats", "--workspace", str(tmp_path)])
+    stats_err = capsys.readouterr().err
+    assert lint_exit.value.code == stats_exit.value.code == 2
+    assert lint_err.strip().splitlines()[-1].replace("lint", "stats") == stats_err.strip().splitlines()[-1]
+    assert "the following arguments are required: session_id" in lint_err
+    assert "the following arguments are required: session_id" in stats_err
