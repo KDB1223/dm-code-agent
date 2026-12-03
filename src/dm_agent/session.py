@@ -1213,6 +1213,168 @@ def session_search(events: list[dict[str, Any]], *, session_id: str = "") -> dic
     }
 
 
+_LINT_TRUNCATED_NOTE = "note: stopped after 200 files"
+
+
+def _unparsed_lint() -> dict[str, Any]:
+    """Parsed lint fields when the output has no structured header."""
+    return {
+        "lint_status": None,
+        "files": None,
+        "issues": None,
+        "truncated": None,
+    }
+
+
+def _parse_lint_header(output: str) -> dict[str, Any]:
+    """Copy the structured ``lint_python`` header, or leave every field null.
+
+    The header is the first three lines, split on ``\\n`` only. A trailing
+    newline is not required. The lines must be, in order, ``status: ``
+    plus the recorded token, then ``files:`` and ``issues:`` each followed
+    by ASCII digits only. The token is copied as recorded and is not
+    rewritten. Anything else, including a refusal, a validation error,
+    ``No Python files found.`` by itself, a header buried under another
+    line, or an issue body, leaves every parsed field null. A recorded 0
+    stays 0. Counts are not guessed from later lines.
+
+    When those three lines match, ``truncated`` is true only if the
+    immediate fourth line is exactly ``note: stopped after 200 files``.
+    Otherwise ``truncated`` is false. Later lines are not scanned for
+    that note. This does not run ``lint_python`` and does not count
+    issue rows.
+    """
+    lines = output.split("\n")
+    if len(lines) < 3:
+        return _unparsed_lint()
+    status_line, files_line, issues_line = lines[:3]
+    if not status_line.startswith("status: "):
+        return _unparsed_lint()
+    files = _pytest_header_count(files_line, "files")
+    issues = _pytest_header_count(issues_line, "issues")
+    if files is None or issues is None:
+        return _unparsed_lint()
+    fourth = lines[3] if len(lines) > 3 else None
+    return {
+        "lint_status": status_line[len("status: ") :],
+        "files": files,
+        "issues": issues,
+        "truncated": fourth == _LINT_TRUNCATED_NOTE,
+    }
+
+
+def session_lint(events: list[dict[str, Any]], *, session_id: str = "") -> dict[str, Any]:
+    """List every logged ``lint_python`` call in log order.
+
+    Only a ``tool_call`` whose ``tool`` is exactly ``lint_python`` is
+    included. ``run_shell``, ``run_pytest``, ``search``, file tools, and
+    any other name are ignored, including ``lint_python `` (trailing
+    space), ``Lint_Python``, and ``tool: null``. A ``tool_result`` with
+    no matching call does not invent a row. ``error``, ``final``, and
+    thoughts are ignored.
+
+    Pairing matches ``_tool_result_ok``: the last ``tool_result`` whose
+    ``call_id`` is a non-empty string supplies ``ok`` and ``output``.
+    A later result replaces an earlier one for that id. A result that
+    appears before the call still pairs, because the scan covers the
+    whole log. Two calls that share an id both use that last result.
+
+    ``status`` is ``ok`` when the call id is a non-empty string and that
+    last result has ``ok`` true. ``status`` is ``failed`` when the id is
+    a non-empty string and a paired result exists whose ``ok`` is not
+    true, including numeric 1 and a lint run that found issues, because
+    ``lint_python`` records ``ok`` false when the report has issues.
+    ``status`` is ``unpaired`` when the id is missing, not a string, or
+    empty, or when no result shares it. There is no fourth status. Words
+    such as ``fail``, ``Refused``, or ``Path not found`` in the output
+    do not override this pairing status.
+
+    ``step`` is the integer step, including 0 and negatives. Bools and
+    other types are null. ``call_id`` is the recorded id when it is a
+    non-empty string, and null otherwise. A whitespace-only id such as
+    ``" "`` is kept. ``path`` is ``arguments.path`` when that value is a
+    string, including empty or whitespace-only. It is not stripped or
+    rewritten. A missing ``arguments`` object, a non-dict, or a non-string
+    path is null. The tool default ``.`` is not filled in.
+
+    ``output`` is the last paired result's ``output`` when that value is
+    a string, including empty, and null otherwise. A later non-string
+    output for the same id makes ``output`` null. An unpaired call has
+    null output.
+
+    When ``output`` is a string, ``lint_status``, ``files``, ``issues``,
+    and ``truncated`` come from ``_parse_lint_header``. Otherwise those
+    fields are null. A parsed 0 is a real recorded 0. Unknown is null,
+    never 0.
+
+    ``n`` is the number of listed calls. ``n_ok``, ``n_failed``, and
+    ``n_unpaired`` count those pairing statuses and partition ``n``.
+    There is no filter. ``session_id`` is the first non-empty string id
+    in the log, or the provided ``session_id`` when the log has none.
+
+    This reads the events only. It does not execute ``lint_python``,
+    construct the tool registry, call a model, or read or diff the
+    workspace.
+    """
+    result_ok = _tool_result_ok(events)
+    last_output: dict[str, Any] = {}
+    for event in events:
+        if event.get("kind") != "tool_result":
+            continue
+        raw_id = event.get("call_id")
+        if isinstance(raw_id, str) and raw_id:
+            last_output[raw_id] = event.get("output")
+
+    calls: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("kind") != "tool_call":
+            continue
+        if event.get("tool") != "lint_python":
+            continue
+        raw_call_id = event.get("call_id")
+        call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
+        arguments = event.get("arguments")
+        path = None
+        if isinstance(arguments, dict):
+            raw_path = arguments.get("path")
+            if isinstance(raw_path, str):
+                path = raw_path
+        if call_id is not None and call_id in result_ok:
+            status = "ok" if result_ok[call_id] else "failed"
+            output = last_output.get(call_id)
+            if not isinstance(output, str):
+                output = None
+        else:
+            status = "unpaired"
+            output = None
+        parsed = _parse_lint_header(output) if isinstance(output, str) else _unparsed_lint()
+        calls.append(
+            {
+                "step": _event_step(event),
+                "call_id": call_id,
+                "path": path,
+                "status": status,
+                "lint_status": parsed["lint_status"],
+                "files": parsed["files"],
+                "issues": parsed["issues"],
+                "truncated": parsed["truncated"],
+                "output": output,
+            }
+        )
+
+    n_ok = sum(call["status"] == "ok" for call in calls)
+    n_failed = sum(call["status"] == "failed" for call in calls)
+    n_unpaired = sum(call["status"] == "unpaired" for call in calls)
+    return {
+        "session_id": _first_session_id(events, session_id),
+        "n": len(calls),
+        "n_ok": n_ok,
+        "n_failed": n_failed,
+        "n_unpaired": n_unpaired,
+        "calls": calls,
+    }
+
+
 def _recorded_lines(text: str) -> tuple[list[str], bool]:
     """Split ``text`` on ``\\n`` and report whether it ends with a newline.
 

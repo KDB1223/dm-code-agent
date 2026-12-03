@@ -683,6 +683,102 @@ def format_search(payload: dict[str, Any]) -> str:
     return head + "\n" + "\n\n".join(blocks) + "\n"
 
 
+def _lint_result_line(item: dict[str, Any]) -> str | None:
+    """The ``result:`` line, or None when ``lint_status`` was not parsed.
+
+    ``lint_status`` must be a string, including an empty string. ``files``
+    and ``issues`` are appended only when they are ints and not bools,
+    including a recorded 0. ``truncated`` is appended only when it is a
+    bool.
+    """
+    status = item.get("lint_status")
+    if not isinstance(status, str):
+        return None
+    parts = [f"result: {status}"]
+    files = item.get("files")
+    if isinstance(files, int) and not isinstance(files, bool):
+        parts.append(f"files={files}")
+    issues = item.get("issues")
+    if isinstance(issues, int) and not isinstance(issues, bool):
+        parts.append(f"issues={issues}")
+    truncated = item.get("truncated")
+    if isinstance(truncated, bool):
+        parts.append("truncated=true" if truncated else "truncated=false")
+    return "  " + " ".join(parts)
+
+
+def format_lint(payload: dict[str, Any]) -> str:
+    """Text for ``sessions lint``. Field order is fixed.
+
+    The first line names the session. A missing or non-string id is
+    ``(unknown)``. The next line is ``lint calls={n} ok={n_ok}
+    failed={n_failed} unpaired={n_unpaired}``. Counts come from the
+    payload. A bool or other non-int count is printed as 0. Zero calls
+    are those two lines and a trailing newline, with no extra blank line.
+
+    Otherwise a blank line, then one block per call in payload order.
+    Blocks are separated by one blank line, and a trailing newline
+    follows the last block. A non-list ``calls`` value is empty. An
+    entry that is not a dict is skipped. The summary counts are not
+    recomputed from the blocks.
+
+    A block starts with ``step={step} call_id={call_id} status={status}``.
+    A missing step is ``step=?``. A null call id is ``call_id=(none)``.
+    The path follows. A null path is ``path: (none)``. A string path is
+    printed as recorded, including an empty or whitespace-only string.
+    A path that contains a newline is indented the same way
+    ``format_pytest`` indents a path. The ``result:`` line is omitted
+    when ``lint_status`` is null. An output line is printed only when
+    ``output`` is a string, including an empty string. That line is a
+    one-line preview, not the full text.
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+    session_id = _search_session_id(payload.get("session_id"))
+    n = _shell_count(payload.get("n", 0))
+    n_ok = _shell_count(payload.get("n_ok", 0))
+    n_failed = _shell_count(payload.get("n_failed", 0))
+    n_unpaired = _shell_count(payload.get("n_unpaired", 0))
+    head = (
+        f"session {session_id}\n"
+        f"lint calls={n} ok={n_ok} failed={n_failed} unpaired={n_unpaired}\n"
+    )
+    raw_calls = payload.get("calls")
+    calls = raw_calls if isinstance(raw_calls, list) else []
+    blocks: list[str] = []
+    for item in calls:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status", "")
+        if not isinstance(status, str):
+            status = ""
+        header = (
+            f"step={_shell_step(item.get('step'))} "
+            f"call_id={_shell_call_id(item.get('call_id'))} "
+            f"status={status}"
+        )
+        lines = [header]
+        path = item.get("path")
+        if isinstance(path, str):
+            lines.extend(_pytest_text_lines("path", path))
+        else:
+            lines.append("  path: (none)")
+        result = _lint_result_line(item)
+        if result is not None:
+            lines.append(result)
+        output = item.get("output")
+        if isinstance(output, str):
+            preview = _shell_output_preview(output)
+            if preview == "":
+                lines.append("  output:")
+            else:
+                lines.append(f"  output: {preview}")
+        blocks.append("\n".join(lines))
+    if not blocks:
+        return head
+    return head + "\n" + "\n\n".join(blocks) + "\n"
+
+
 def _compare_int(value: Any) -> int:
     """Integer count from a comparison payload. Bools and other types are 0."""
     if isinstance(value, bool) or not isinstance(value, int):
