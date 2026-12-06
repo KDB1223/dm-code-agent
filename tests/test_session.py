@@ -12,6 +12,7 @@ from dm_agent.present import (
     format_lint,
     format_patch,
     format_pytest,
+    format_reads,
     format_search,
     format_shell,
     format_stats,
@@ -31,6 +32,7 @@ from dm_agent.session import (
     session_lint,
     session_patch,
     session_pytest,
+    session_reads,
     session_search,
     session_shell,
     session_stats,
@@ -5728,6 +5730,861 @@ def test_session_lint_empty_events_and_format() -> None:
     assert "y" * 118 not in over_block
     assert "result:" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
     assert "files=0" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+    assert "result:" not in skipped.split("call_id=c-plain", 1)[1].split("call_id=c-trunc-false", 1)[0]
+    assert "truncated=true" in skipped
+    assert "truncated=false" in skipped
+
+
+def _reads_row(
+    step,
+    call_id,
+    path,
+    offset,
+    limit,
+    status,
+    start_line,
+    end_line,
+    total_lines,
+    truncated,
+    output,
+) -> dict:
+    return {
+        "step": step,
+        "call_id": call_id,
+        "path": path,
+        "offset": offset,
+        "limit": limit,
+        "status": status,
+        "start_line": start_line,
+        "end_line": end_line,
+        "total_lines": total_lines,
+        "truncated": truncated,
+        "output": output,
+    }
+
+
+def test_session_reads_lists_read_file_calls_in_log_order(tmp_path: Path, monkeypatch) -> None:
+    import ast
+    import os
+
+    import dm_agent.tools.files as files_mod
+
+    monkeypatch.chdir(tmp_path)
+    real_parse = ast.parse
+    real_walk = os.walk
+    real_read_bytes = Path.read_bytes
+
+    def boom(*args, **kwargs):
+        raise AssertionError("session_reads must not run read_file")
+
+    def _reads_frame() -> bool:
+        import traceback
+
+        for frame in traceback.extract_stack():
+            path = frame.filename.replace("\\", "/")
+            if path.endswith("dm_agent/tools/files.py"):
+                return True
+            if frame.name in {
+                "session_reads",
+                "_parse_reads_header",
+                "_read_header_range",
+                "_read_more_lines_note",
+            }:
+                return True
+        return False
+
+    def guarded_parse(*args, **kwargs):
+        if _reads_frame():
+            raise AssertionError("session_reads must not parse Python")
+        return real_parse(*args, **kwargs)
+
+    def guarded_walk(*args, **kwargs):
+        if _reads_frame():
+            raise AssertionError("session_reads must not walk the workspace")
+        return real_walk(*args, **kwargs)
+
+    def guarded_read_bytes(self, *args, **kwargs):
+        if _reads_frame():
+            raise AssertionError("session_reads must not read the workspace file")
+        return real_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(files_mod, "read_file", boom)
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+    monkeypatch.setattr(os, "walk", guarded_walk)
+    monkeypatch.setattr(ast, "parse", guarded_parse)
+    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+
+    normal = (
+        "src/你好.py  lines 1-2 of 2\n"
+        "     1|def add(a, b):\n"
+        "     2|    return a - b"
+    )
+    empty_file = "notes/空.txt  lines 0-0 of 0\n<empty>"
+    truncated = (
+        "pkg/a.py  lines 10-11 of 40\n"
+        "    10|alpha\n"
+        "    11|beta\n"
+        "...[29 more lines; raise offset or limit]"
+    )
+    note_in_body = (
+        "body.py  lines 1-1 of 1\n"
+        "     1|...[3 more lines; raise offset or limit]"
+    )
+    note_middle = (
+        "mid.py  lines 1-1 of 5\n"
+        "...[4 more lines; raise offset or limit]\n"
+        "     1|x"
+    )
+    mix = (
+        "mix.py  lines 1-1 of 8\n"
+        "     1|...[99 more lines; raise offset or limit]\n"
+        "...[3 more lines; raise offset or limit]"
+    )
+    buried = "report\nsrc/a.py  lines 1-2 of 2\n     1|x"
+    one_space = "one.py lines 1-2 of 2\n     1|x"
+    trailing_word = "extra.py  lines 1-2 of 2 extra"
+    malformed_note = (
+        "note.py  lines 1-1 of 3\n"
+        "...[x more lines; raise offset or limit]"
+    )
+    zeros_header = "zeros.py  lines 0-0 of 0"
+    leading_zeros = "pad.py  lines 01-02 of 03"
+    explicit = "def.py  lines 1-400 of 400\n     1|x"
+    none_path_out = "none.py  lines 2-2 of 4\n     2|y"
+    early = "early.py  lines 5-5 of 9\n     5|early"
+    numeric = "num.py  lines 3-3 of 3\n     3|n"
+    shared = "shared.py  lines 8-8 of 8\n     8|s"
+    header_fail = "mismatch.py  lines 1-1 of 1\n     1|x"
+    embedded = "weird  lines 9-9 of 9  lines 1-2 of 3\n     1|x"
+    three_spaces = "three.py   lines 1-2 of 2"
+    note_trailing_nl = (
+        "nlnote.py  lines 1-1 of 4\n"
+        "     1|z\n"
+        "...[3 more lines; raise offset or limit]\n"
+    )
+    long_output = "a.py  lines 1-1 of 1\n     1|" + ("x" * 130)
+    not_a_file = "Not a file: missing.py"
+    bad_range = "offset and limit must be >= 1"
+    binary = "Refusing to read binary file: data.bin"
+    past_end = "a.py has 2 lines; offset 10 is past the end"
+    refused = "Refused: path is outside the workspace"
+    large = (
+        "File is larger than 2MB. Read a smaller range with offset and limit, or use search."
+    )
+    none = (None, None, None, None)
+    events = [
+        {"session_id": "sess-1", "step": 0, "kind": "session_start", "task": "audit"},
+        {"step": 36, "kind": "tool_result", "call_id": "c-early", "ok": True, "output": early},
+        _call(1, "read_file", "c-ok", {"path": "src/你好.py", "offset": 1, "limit": 2}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-ok", "ok": True, "output": normal},
+        _call(1, "write_file", "c-write", {"path": "notes/out.txt", "content": "x"}),
+        _call(1, "edit_file", "c-edit", {"path": "a.py", "old": "a", "new": "b"}),
+        _call(1, "list_dir", "c-list-dir", {"path": "src"}),
+        _call(1, "search", "c-search", {"pattern": "SHOULD-NOT-SEARCH", "path": "src"}),
+        _call(1, "lint_python", "c-lint", {"path": "app.py"}),
+        _call(1, "run_pytest", "c-py", {"path": "tests"}),
+        _call(1, "run_shell", "c-shell", {"command": "echo SHOULD-NOT-LIST"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-shell", "ok": True, "output": normal},
+        _call(3, "read_file", "c-empty-file", {"path": "notes/空.txt"}),
+        {"step": 3, "kind": "tool_result", "call_id": "c-empty-file", "ok": True, "output": empty_file},
+        _call(4, "read_file", "c-trunc", {"path": "pkg/a.py", "offset": 10, "limit": 2}),
+        {"step": 4, "kind": "tool_result", "call_id": "c-trunc", "ok": True, "output": truncated},
+        _call(5, "read_file", "c-notfile", {"path": "missing.py"}),
+        {"step": 5, "kind": "tool_result", "call_id": "c-notfile", "ok": False, "output": not_a_file},
+        _call(6, "read_file", "c-range", {"path": "a.py", "offset": 0, "limit": 0}),
+        {"step": 6, "kind": "tool_result", "call_id": "c-range", "ok": False, "output": bad_range},
+        _call(7, "read_file", "c-binary", {"path": "data.bin", "offset": True, "limit": False}),
+        {"step": 7, "kind": "tool_result", "call_id": "c-binary", "ok": False, "output": binary},
+        _call(8, "read_file", "c-past", {"path": "a.py", "offset": 10, "limit": 1.5}),
+        {"step": 8, "kind": "tool_result", "call_id": "c-past", "ok": False, "output": past_end},
+        _call(9, "read_file", "c-refused", {"path": "../secret"}),
+        {"step": 9, "kind": "tool_result", "call_id": "c-refused", "ok": False, "output": refused},
+        _call(10, "read_file", "c-open", {"path": "open.py", "offset": 5, "limit": 5}),
+        _call(11, "read_file", "c-body", {"path": "body.py"}),
+        {"step": 11, "kind": "tool_result", "call_id": "c-body", "ok": True, "output": note_in_body},
+        _call(12, "read_file", "c-middle", {"path": "mid.py"}),
+        {"step": 12, "kind": "tool_result", "call_id": "c-middle", "ok": True, "output": note_middle},
+        _call(13, "read_file", "c-mix", {"path": "mix.py"}),
+        {"step": 13, "kind": "tool_result", "call_id": "c-mix", "ok": True, "output": mix},
+        _call(14, "read_file", "c-buried", {"path": "buried.py"}),
+        {"step": 14, "kind": "tool_result", "call_id": "c-buried", "ok": True, "output": buried},
+        _call(15, "read_file", "c-onespace", {"path": "one.py"}),
+        {"step": 15, "kind": "tool_result", "call_id": "c-onespace", "ok": True, "output": one_space},
+        _call(16, "read_file", "c-extra", {"path": "extra.py"}),
+        {"step": 16, "kind": "tool_result", "call_id": "c-extra", "ok": True, "output": trailing_word},
+        _call(17, "read_file", "c-badnote", {"path": "note.py"}),
+        {"step": 17, "kind": "tool_result", "call_id": "c-badnote", "ok": True, "output": malformed_note},
+        _call(18, "read_file", "c-zeros", {"path": "zeros.py"}),
+        {"step": 18, "kind": "tool_result", "call_id": "c-zeros", "ok": True, "output": zeros_header},
+        _call(19, "read_file", "c-pad", {"path": "pad.py"}),
+        {"step": 19, "kind": "tool_result", "call_id": "c-pad", "ok": True, "output": leading_zeros},
+        _call(20, "read_file", "c-stroff", {"path": "str.py", "offset": "1", "limit": "400"}),
+        {"step": 20, "kind": "tool_result", "call_id": "c-stroff", "ok": True, "output": "ran"},
+        _call(21, "read_file", "c-explicit", {"path": "def.py", "offset": 1, "limit": 400}),
+        {"step": 21, "kind": "tool_result", "call_id": "c-explicit", "ok": True, "output": explicit},
+        _call(22, "read_file", "c-neg", {"path": "neg.py", "offset": -1, "limit": 0}),
+        {"step": 22, "kind": "tool_result", "call_id": "c-neg", "ok": False, "output": bad_range},
+        _call(23, "read_file", "c-none-off", {"path": "none.py", "offset": None, "limit": 8}),
+        {"step": 23, "kind": "tool_result", "call_id": "c-none-off", "ok": True, "output": none_path_out},
+        _call(24, "read_file", "c-space", {"path": "  "}),
+        {"step": 24, "kind": "tool_result", "call_id": "c-space", "ok": True, "output": "ok"},
+        _call(25, "read_file", "c-empty", {"path": ""}),
+        {"step": 25, "kind": "tool_result", "call_id": "c-empty", "ok": True, "output": ""},
+        _call(26, "read_file", "c-dot", {"path": "./src/../src/a.py"}),
+        {"step": 26, "kind": "tool_result", "call_id": "c-dot", "ok": True, "output": "dot"},
+        _call(27, "read_file", "c-long", {"path": "a\nb", "offset": 1, "limit": 1}),
+        {"step": 27, "kind": "tool_result", "call_id": "c-long", "ok": False, "output": long_output},
+        {
+            "step": 27,
+            "kind": "tool_call",
+            "tool": "read_file ",
+            "call_id": "c-space-name",
+            "arguments": {"path": "ignored-space"},
+        },
+        {
+            "step": 27,
+            "kind": "tool_call",
+            "tool": "Read_file",
+            "call_id": "c-case",
+            "arguments": {"path": "ignored-case"},
+        },
+        {
+            "step": 27,
+            "kind": "tool_call",
+            "tool": "read",
+            "call_id": "c-read",
+            "arguments": {"path": "ignored-read"},
+        },
+        {
+            "step": 27,
+            "kind": "tool_call",
+            "tool": None,
+            "call_id": "c-none-tool",
+            "arguments": {"path": "ignored-none"},
+        },
+        _call(28, "read_file", "c-num", {"path": "num.py", "offset": 3, "limit": 3}),
+        {"step": 28, "kind": "tool_result", "call_id": "c-num", "ok": 1, "output": numeric},
+        _call(29, "read_file", "c-flip", {"path": "flip.py"}),
+        {"step": 29, "kind": "tool_result", "call_id": "c-flip", "ok": True, "output": normal},
+        {"step": 29, "kind": "tool_result", "call_id": "c-flip", "ok": False, "output": "second failed"},
+        {"step": 30, "kind": "tool_call", "tool": "read_file", "arguments": {"path": "pwd.py"}},
+        _call(30, "read_file", "", {"path": "ls.py"}),
+        {"step": 30, "kind": "tool_result", "call_id": "", "ok": True, "output": "ignored-empty-id"},
+        {
+            "step": 31,
+            "kind": "tool_call",
+            "tool": "read_file",
+            "call_id": 7,
+            "arguments": {"path": "true.py", "offset": 1, "limit": 1},
+        },
+        {
+            "step": True,
+            "kind": "tool_call",
+            "tool": "read_file",
+            "call_id": "c-list",
+            "arguments": ["src/a.py"],
+        },
+        {"step": 32, "kind": "tool_call", "tool": "read_file", "call_id": "c-no-args"},
+        {"step": 32, "kind": "tool_result", "call_id": "c-no-args", "ok": False},
+        _call(33, "read_file", "c-omit", {}),
+        {"step": 33, "kind": "tool_result", "call_id": "c-omit", "ok": True, "output": "ran"},
+        _call(34, "read_file", "c-none-path", {"path": None, "limit": 4}),
+        {"step": 34, "kind": "tool_result", "call_id": "c-none-path", "ok": True, "output": none_path_out},
+        _call(35, "read_file", "c-shared", {"path": "first.py"}),
+        _call(35, "read_file", "c-shared", {"path": "second.py", "offset": 8}),
+        {"step": 35, "kind": "tool_result", "call_id": "c-shared", "ok": True, "output": shared},
+        _call(36, "read_file", "c-early", {"path": "early.py"}),
+        _call(37, "read_file", "c-drop", {"path": "drop.py", "offset": 2, "limit": 2}),
+        {"step": 37, "kind": "tool_result", "call_id": "c-drop", "ok": False, "output": normal},
+        {"step": 37, "kind": "tool_result", "call_id": "c-drop", "ok": True, "output": 5},
+        _call(38, "read_file", " ", {"path": "space.py"}),
+        {"step": 38, "kind": "tool_result", "call_id": " ", "ok": False, "output": "id kept"},
+        _call(0, "read_file", "c-zero", {"path": "zero.py"}),
+        {"step": 0, "kind": "tool_result", "call_id": "c-zero", "ok": True, "output": "zero"},
+        _call(-1, "read_file", "c-negstep", {"path": "negstep.py"}),
+        {"step": -1, "kind": "tool_result", "call_id": "c-negstep", "ok": True, "output": "neg"},
+        {
+            "step": 1.5,
+            "kind": "tool_call",
+            "tool": "read_file",
+            "call_id": "c-float-step",
+            "arguments": {"path": "f.py"},
+        },
+        _call(39, "read_file", "c-words", {"path": "ghost.py"}),
+        {"step": 39, "kind": "tool_result", "call_id": "c-words", "ok": True, "output": "Not a file: ghost"},
+        _call(40, "read_file", "c-header-fail", {"path": "mismatch.py", "offset": 1, "limit": 1}),
+        {
+            "step": 40,
+            "kind": "tool_result",
+            "call_id": "c-header-fail",
+            "ok": False,
+            "output": header_fail,
+        },
+        _call(41, "read_file", "c-embedded", {"path": "weird.py"}),
+        {"step": 41, "kind": "tool_result", "call_id": "c-embedded", "ok": True, "output": embedded},
+        _call(42, "read_file", "c-three", {"path": "three.py"}),
+        {"step": 42, "kind": "tool_result", "call_id": "c-three", "ok": True, "output": three_spaces},
+        _call(43, "read_file", "c-large", {"path": "big.bin"}),
+        {"step": 43, "kind": "tool_result", "call_id": "c-large", "ok": False, "output": large},
+        _call(44, "read_file", "c-nlnote", {"path": "nlnote.py"}),
+        {
+            "step": 44,
+            "kind": "tool_result",
+            "call_id": "c-nlnote",
+            "ok": True,
+            "output": note_trailing_nl,
+        },
+        {
+            "step": 45,
+            "kind": "tool_result",
+            "tool": "read_file",
+            "call_id": "c-ghost",
+            "ok": False,
+            "output": "src/ghost.py  lines 1-1 of 1\n",
+        },
+        {"step": 45, "kind": "error", "content": "boom"},
+        {"step": 45, "kind": "final", "content": "done"},
+        {"step": 45, "kind": "thought", "content": "nope"},
+    ]
+    expected_calls = [
+        _reads_row(1, "c-ok", "src/你好.py", 1, 2, "ok", 1, 2, 2, False, normal),
+        _reads_row(3, "c-empty-file", "notes/空.txt", None, None, "ok", 0, 0, 0, False, empty_file),
+        _reads_row(4, "c-trunc", "pkg/a.py", 10, 2, "ok", 10, 11, 40, True, truncated),
+        _reads_row(5, "c-notfile", "missing.py", None, None, "failed", *none, not_a_file),
+        _reads_row(6, "c-range", "a.py", 0, 0, "failed", *none, bad_range),
+        _reads_row(7, "c-binary", "data.bin", None, None, "failed", *none, binary),
+        _reads_row(8, "c-past", "a.py", 10, None, "failed", *none, past_end),
+        _reads_row(9, "c-refused", "../secret", None, None, "failed", *none, refused),
+        _reads_row(10, "c-open", "open.py", 5, 5, "unpaired", *none, None),
+        _reads_row(11, "c-body", "body.py", None, None, "ok", 1, 1, 1, False, note_in_body),
+        _reads_row(12, "c-middle", "mid.py", None, None, "ok", 1, 1, 5, True, note_middle),
+        _reads_row(13, "c-mix", "mix.py", None, None, "ok", 1, 1, 8, True, mix),
+        _reads_row(14, "c-buried", "buried.py", None, None, "ok", *none, buried),
+        _reads_row(15, "c-onespace", "one.py", None, None, "ok", *none, one_space),
+        _reads_row(16, "c-extra", "extra.py", None, None, "ok", *none, trailing_word),
+        _reads_row(17, "c-badnote", "note.py", None, None, "ok", 1, 1, 3, False, malformed_note),
+        _reads_row(18, "c-zeros", "zeros.py", None, None, "ok", 0, 0, 0, False, zeros_header),
+        _reads_row(19, "c-pad", "pad.py", None, None, "ok", 1, 2, 3, False, leading_zeros),
+        _reads_row(20, "c-stroff", "str.py", None, None, "ok", *none, "ran"),
+        _reads_row(21, "c-explicit", "def.py", 1, 400, "ok", 1, 400, 400, False, explicit),
+        _reads_row(22, "c-neg", "neg.py", -1, 0, "failed", *none, bad_range),
+        _reads_row(23, "c-none-off", "none.py", None, 8, "ok", 2, 2, 4, False, none_path_out),
+        _reads_row(24, "c-space", "  ", None, None, "ok", *none, "ok"),
+        _reads_row(25, "c-empty", "", None, None, "ok", *none, ""),
+        _reads_row(26, "c-dot", "./src/../src/a.py", None, None, "ok", *none, "dot"),
+        _reads_row(27, "c-long", "a\nb", 1, 1, "failed", 1, 1, 1, False, long_output),
+        _reads_row(28, "c-num", "num.py", 3, 3, "failed", 3, 3, 3, False, numeric),
+        _reads_row(29, "c-flip", "flip.py", None, None, "failed", *none, "second failed"),
+        _reads_row(30, None, "pwd.py", None, None, "unpaired", *none, None),
+        _reads_row(30, None, "ls.py", None, None, "unpaired", *none, None),
+        _reads_row(31, None, "true.py", 1, 1, "unpaired", *none, None),
+        _reads_row(None, "c-list", None, None, None, "unpaired", *none, None),
+        _reads_row(32, "c-no-args", None, None, None, "failed", *none, None),
+        _reads_row(33, "c-omit", None, None, None, "ok", *none, "ran"),
+        _reads_row(34, "c-none-path", None, None, 4, "ok", 2, 2, 4, False, none_path_out),
+        _reads_row(35, "c-shared", "first.py", None, None, "ok", 8, 8, 8, False, shared),
+        _reads_row(35, "c-shared", "second.py", 8, None, "ok", 8, 8, 8, False, shared),
+        _reads_row(36, "c-early", "early.py", None, None, "ok", 5, 5, 9, False, early),
+        _reads_row(37, "c-drop", "drop.py", 2, 2, "ok", *none, None),
+        _reads_row(38, " ", "space.py", None, None, "failed", *none, "id kept"),
+        _reads_row(0, "c-zero", "zero.py", None, None, "ok", *none, "zero"),
+        _reads_row(-1, "c-negstep", "negstep.py", None, None, "ok", *none, "neg"),
+        _reads_row(None, "c-float-step", "f.py", None, None, "unpaired", *none, None),
+        _reads_row(39, "c-words", "ghost.py", None, None, "ok", *none, "Not a file: ghost"),
+        _reads_row(40, "c-header-fail", "mismatch.py", 1, 1, "failed", 1, 1, 1, False, header_fail),
+        _reads_row(41, "c-embedded", "weird.py", None, None, "ok", 1, 2, 3, False, embedded),
+        _reads_row(42, "c-three", "three.py", None, None, "ok", 1, 2, 2, False, three_spaces),
+        _reads_row(43, "c-large", "big.bin", None, None, "failed", *none, large),
+        _reads_row(44, "c-nlnote", "nlnote.py", None, None, "ok", 1, 1, 4, True, note_trailing_nl),
+    ]
+    try:
+        payload = session_reads(events)
+    finally:
+        monkeypatch.setattr(os, "walk", real_walk)
+        monkeypatch.setattr(ast, "parse", real_parse)
+        monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
+    n_ok = sum(row["status"] == "ok" for row in expected_calls)
+    n_failed = sum(row["status"] == "failed" for row in expected_calls)
+    n_unpaired = sum(row["status"] == "unpaired" for row in expected_calls)
+    assert list(payload) == ["session_id", "n", "n_ok", "n_failed", "n_unpaired", "calls"]
+    assert payload == {
+        "session_id": "sess-1",
+        "n": len(expected_calls),
+        "n_ok": n_ok,
+        "n_failed": n_failed,
+        "n_unpaired": n_unpaired,
+        "calls": expected_calls,
+    }
+    assert payload["n_ok"] + payload["n_failed"] + payload["n_unpaired"] == payload["n"]
+    keys = [
+        "step",
+        "call_id",
+        "path",
+        "offset",
+        "limit",
+        "status",
+        "start_line",
+        "end_line",
+        "total_lines",
+        "truncated",
+        "output",
+    ]
+    for call in payload["calls"]:
+        assert list(call) == keys
+        assert call["status"] in {"ok", "failed", "unpaired"}
+    paths = [call["path"] for call in payload["calls"]]
+    assert "src/你好.py" in paths
+    assert "../secret" in paths
+    assert "./src/../src/a.py" in paths
+    assert "" in paths
+    assert "  " in paths
+    assert "a\nb" in paths
+    assert "notes/out.txt" not in paths
+    assert "ignored-space" not in paths
+    assert "ignored-case" not in paths
+    assert "ignored-read" not in paths
+    assert "ignored-none" not in paths
+    ids = [call["call_id"] for call in payload["calls"]]
+    assert "c-write" not in ids
+    assert "c-edit" not in ids
+    assert "c-list-dir" not in ids
+    assert "c-search" not in ids
+    assert "c-lint" not in ids
+    assert "c-py" not in ids
+    assert "c-shell" not in ids
+    assert "c-ghost" not in ids
+    assert "c-space-name" not in ids
+    assert "c-case" not in ids
+    assert "c-read" not in ids
+    outputs = [call["output"] for call in payload["calls"]]
+    joined = "".join(item or "" for item in outputs)
+    assert "SHOULD-NOT-LIST" not in joined
+    assert "SHOULD-NOT-SEARCH" not in joined
+    assert "ignored-empty-id" not in joined
+    assert "ghost.py  lines" not in joined
+    assert "FIRST-HEADER-SHOULD-DROP" not in joined
+    omit = next(call for call in payload["calls"] if call["call_id"] == "c-omit")
+    assert omit["path"] is None
+    assert omit["offset"] is None
+    assert omit["limit"] is None
+    assert omit["offset"] != 1
+    assert omit["limit"] != 400
+    stroff = next(call for call in payload["calls"] if call["call_id"] == "c-stroff")
+    assert stroff["offset"] is None
+    assert stroff["limit"] is None
+    binary_row = next(call for call in payload["calls"] if call["call_id"] == "c-binary")
+    assert binary_row["offset"] is None
+    assert binary_row["limit"] is None
+    past = next(call for call in payload["calls"] if call["call_id"] == "c-past")
+    assert past["offset"] == 10
+    assert past["limit"] is None
+    explicit_row = next(call for call in payload["calls"] if call["call_id"] == "c-explicit")
+    assert explicit_row["offset"] == 1
+    assert explicit_row["limit"] == 400
+    neg = next(call for call in payload["calls"] if call["call_id"] == "c-neg")
+    assert neg["offset"] == -1
+    assert neg["limit"] == 0
+    zeros_row = next(call for call in payload["calls"] if call["call_id"] == "c-zeros")
+    assert zeros_row["start_line"] == 0
+    assert zeros_row["end_line"] == 0
+    assert zeros_row["total_lines"] == 0
+    assert zeros_row["truncated"] is False
+    empty_row = next(call for call in payload["calls"] if call["call_id"] == "c-empty-file")
+    assert empty_row["start_line"] == 0
+    assert empty_row["total_lines"] == 0
+    assert "<empty>" in empty_row["output"]
+    trunc_row = next(call for call in payload["calls"] if call["call_id"] == "c-trunc")
+    assert trunc_row["truncated"] is True
+    assert trunc_row["start_line"] == 10
+    assert trunc_row["end_line"] == 11
+    assert trunc_row["total_lines"] == 40
+    body = next(call for call in payload["calls"] if call["call_id"] == "c-body")
+    assert body["truncated"] is False
+    assert body["total_lines"] == 1
+    assert "...[3 more lines" in body["output"]
+    mix_row = next(call for call in payload["calls"] if call["call_id"] == "c-mix")
+    assert mix_row["truncated"] is True
+    assert mix_row["total_lines"] == 8
+    assert mix_row["end_line"] == 1
+    buried_row = next(call for call in payload["calls"] if call["call_id"] == "c-buried")
+    assert buried_row["status"] == "ok"
+    assert buried_row["start_line"] is None
+    assert buried_row["truncated"] is None
+    words = next(call for call in payload["calls"] if call["call_id"] == "c-words")
+    assert words["status"] == "ok"
+    assert words["start_line"] is None
+    assert "Not a file" in words["output"]
+    header_fail_row = next(call for call in payload["calls"] if call["call_id"] == "c-header-fail")
+    assert header_fail_row["status"] == "failed"
+    assert header_fail_row["start_line"] == 1
+    dot_row = next(call for call in payload["calls"] if call["call_id"] == "c-dot")
+    assert dot_row["path"] == "./src/../src/a.py"
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-drop")["output"] is None
+    assert next(call for call in payload["calls"] if call["call_id"] == " ")["call_id"] == " "
+    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "src").exists()
+    assert not (tmp_path / "pkg").exists()
+    assert not (tmp_path / "a.py").exists()
+
+    text = format_reads(payload)
+    assert text.startswith(
+        f"session sess-1\nreads calls={payload['n']} ok={payload['n_ok']} "
+        f"failed={payload['n_failed']} unpaired={payload['n_unpaired']}\n"
+    )
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+
+    def preview(value: str) -> str:
+        flat = " ".join(value.splitlines())
+        if len(flat) <= 120:
+            return flat
+        return flat[:117] + "..."
+
+    def block(call_id: str) -> str:
+        marker = f"call_id={call_id} "
+        start = text.index(marker)
+        line_start = text.rfind("\n", 0, start) + 1
+        rest = text[line_start:]
+        end = rest.find("\n\n")
+        if end == -1:
+            return rest[:-1] if rest.endswith("\n") else rest
+        return rest[:end]
+
+    assert block("c-ok") == (
+        "step=1 call_id=c-ok status=ok offset=1 limit=2\n"
+        "  path: src/你好.py\n"
+        "  result: start_line=1 end_line=2 total_lines=2 truncated=false\n"
+        f"  output: {preview(normal)}"
+    )
+    assert block("c-empty-file") == (
+        "step=3 call_id=c-empty-file status=ok\n"
+        "  path: notes/空.txt\n"
+        "  result: start_line=0 end_line=0 total_lines=0 truncated=false\n"
+        f"  output: {preview(empty_file)}"
+    )
+    assert block("c-trunc") == (
+        "step=4 call_id=c-trunc status=ok offset=10 limit=2\n"
+        "  path: pkg/a.py\n"
+        "  result: start_line=10 end_line=11 total_lines=40 truncated=true\n"
+        f"  output: {preview(truncated)}"
+    )
+    assert "result:" not in block("c-notfile")
+    assert "result:" not in block("c-buried")
+    assert "result:" not in block("c-refused")
+    assert block("c-notfile") == (
+        "step=5 call_id=c-notfile status=failed\n"
+        "  path: missing.py\n"
+        "  output: Not a file: missing.py"
+    )
+    assert block("c-binary") == (
+        "step=7 call_id=c-binary status=failed\n"
+        "  path: data.bin\n"
+        "  output: Refusing to read binary file: data.bin"
+    )
+    assert block("c-past") == (
+        "step=8 call_id=c-past status=failed offset=10\n"
+        "  path: a.py\n"
+        "  output: a.py has 2 lines; offset 10 is past the end"
+    )
+    assert block("c-open") == (
+        "step=10 call_id=c-open status=unpaired offset=5 limit=5\n"
+        "  path: open.py"
+    )
+    assert block("c-long") == (
+        "step=27 call_id=c-long status=failed offset=1 limit=1\n"
+        "  path:\n"
+        "    a\n"
+        "    b\n"
+        "  result: start_line=1 end_line=1 total_lines=1 truncated=false\n"
+        f"  output: {preview(long_output)}"
+    )
+    assert long_output not in text
+    assert ("x" * 120) not in text
+    assert block("c-empty") == "step=25 call_id=c-empty status=ok\n  path: \n  output:"
+    assert block("c-omit") == (
+        "step=33 call_id=c-omit status=ok\n"
+        "  path: (none)\n"
+        "  output: ran"
+    )
+    assert block("c-list") == "step=? call_id=c-list status=unpaired\n  path: (none)"
+    assert block("c-zero") == "step=0 call_id=c-zero status=ok\n  path: zero.py\n  output: zero"
+    assert block("c-negstep") == (
+        "step=-1 call_id=c-negstep status=ok\n  path: negstep.py\n  output: neg"
+    )
+    assert block("c-header-fail") == (
+        "step=40 call_id=c-header-fail status=failed offset=1 limit=1\n"
+        "  path: mismatch.py\n"
+        "  result: start_line=1 end_line=1 total_lines=1 truncated=false\n"
+        f"  output: {preview(header_fail)}"
+    )
+    assert block("c-dot") == (
+        "step=26 call_id=c-dot status=ok\n"
+        "  path: ./src/../src/a.py\n"
+        "  output: dot"
+    )
+    assert (
+        "step=38 call_id=  status=failed\n"
+        "  path: space.py\n"
+        "  output: id kept"
+    ) in text
+    assert "SHOULD-NOT-LIST" not in text
+    assert "SHOULD-NOT-SEARCH" not in text
+    assert "ignored-space" not in text
+    assert "你好" in text
+    assert "truncated=true" in text
+    assert "truncated=false" in text
+    assert "result: start_line=0 end_line=0 total_lines=0 truncated=false" in text
+
+
+def test_session_reads_empty_events_and_format() -> None:
+    assert session_reads([]) == {
+        "session_id": "",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_reads(session_reads([])) == (
+        "session (unknown)\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_reads({"session_id": "s", "calls": []}) == (
+        "session s\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_reads({"session_id": "s", "calls": None}) == (
+        "session s\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_reads({}) == "session (unknown)\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    assert format_reads({"session_id": ""}) == (
+        "session (unknown)\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_reads({"session_id": 12}) == (
+        "session (unknown)\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_reads(None) == (  # type: ignore[arg-type]
+        "session (unknown)\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    fallback = session_reads(
+        [{"kind": "final", "step": 1, "content": "done"}],
+        session_id="from-stem",
+    )
+    assert fallback == {
+        "session_id": "from-stem",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_reads(fallback) == (
+        "session from-stem\nreads calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    logged = session_reads(
+        [
+            {
+                "session_id": "",
+                "kind": "tool_call",
+                "tool": "read_file",
+                "call_id": "c",
+                "arguments": {"path": "你好.py"},
+            },
+            {"session_id": "later", "kind": "final", "step": 2, "content": "done"},
+        ],
+        session_id="from-stem",
+    )
+    assert logged["session_id"] == "later"
+    assert logged["n"] == 1
+    assert logged["n_unpaired"] == 1
+    assert logged["calls"] == [
+        _reads_row(None, "c", "你好.py", None, None, "unpaired", None, None, None, None, None)
+    ]
+    exact = "y" * 120
+    over = "y" * 121
+    spaced = "   \n  "
+    skipped = format_reads(
+        {
+            "session_id": "s",
+            "n": True,
+            "n_ok": "1",
+            "n_failed": None,
+            "n_unpaired": 1.5,
+            "calls": [
+                None,
+                "read_file",
+                {
+                    "step": None,
+                    "call_id": None,
+                    "path": None,
+                    "offset": True,
+                    "limit": 1.5,
+                    "status": None,
+                    "start_line": None,
+                    "end_line": None,
+                    "total_lines": None,
+                    "truncated": None,
+                    "output": None,
+                },
+                {
+                    "step": 1,
+                    "call_id": "",
+                    "path": "src/a.py",
+                    "offset": 10,
+                    "limit": 20,
+                    "status": "ok",
+                    "start_line": None,
+                    "end_line": 2,
+                    "total_lines": 3,
+                    "truncated": False,
+                    "output": "hi\nthere",
+                },
+                {
+                    "step": 2,
+                    "call_id": "c-empty-out",
+                    "path": "",
+                    "offset": None,
+                    "limit": None,
+                    "status": "ok",
+                    "start_line": 0,
+                    "end_line": 0,
+                    "total_lines": 0,
+                    "truncated": False,
+                    "output": "",
+                },
+                {
+                    "step": 3,
+                    "call_id": "c-exact",
+                    "path": "tests/exact.py",
+                    "offset": 1,
+                    "limit": None,
+                    "status": "failed",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "total_lines": 9,
+                    "truncated": True,
+                    "output": exact + "\n",
+                },
+                {
+                    "step": 4,
+                    "call_id": "c-over",
+                    "path": "a\n\nb",
+                    "offset": "1",
+                    "limit": 400,
+                    "status": "failed",
+                    "start_line": 1,
+                    "end_line": True,
+                    "total_lines": 1,
+                    "truncated": "false",
+                    "output": over,
+                },
+                {
+                    "step": 5,
+                    "call_id": "c-spaces",
+                    "path": "  tests  ",
+                    "offset": 0,
+                    "limit": 0,
+                    "status": "ok",
+                    "start_line": 0,
+                    "end_line": 0,
+                    "total_lines": 0,
+                    "truncated": False,
+                    "output": spaced,
+                },
+                {
+                    "step": 6,
+                    "call_id": "c-plain",
+                    "path": "p",
+                    "offset": None,
+                    "limit": False,
+                    "status": "ok",
+                    "start_line": True,
+                    "end_line": 1,
+                    "total_lines": 1,
+                    "truncated": True,
+                    "output": 5,
+                },
+                {
+                    "step": -1,
+                    "call_id": "c-trunc-false",
+                    "path": "dir",
+                    "offset": -3,
+                    "limit": None,
+                    "status": "unpaired",
+                    "start_line": 2,
+                    "end_line": 2,
+                    "total_lines": 8,
+                    "truncated": False,
+                    "output": None,
+                },
+                {
+                    "step": 7,
+                    "call_id": " ",
+                    "path": "\n",
+                    "offset": None,
+                    "limit": 9,
+                    "status": "",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "total_lines": 4,
+                    "truncated": True,
+                    "output": "你好",
+                },
+            ],
+        }
+    )
+    assert skipped == (
+        "session s\n"
+        "reads calls=0 ok=0 failed=0 unpaired=0\n"
+        "\n"
+        "step=? call_id=(none) status=\n"
+        "  path: (none)\n"
+        "\n"
+        "step=1 call_id=(none) status=ok offset=10 limit=20\n"
+        "  path: src/a.py\n"
+        "  output: hi there\n"
+        "\n"
+        "step=2 call_id=c-empty-out status=ok\n"
+        "  path: \n"
+        "  result: start_line=0 end_line=0 total_lines=0 truncated=false\n"
+        "  output:\n"
+        "\n"
+        "step=3 call_id=c-exact status=failed offset=1\n"
+        "  path: tests/exact.py\n"
+        "  result: start_line=1 end_line=2 total_lines=9 truncated=true\n"
+        f"  output: {exact}\n"
+        "\n"
+        "step=4 call_id=c-over status=failed limit=400\n"
+        "  path:\n"
+        "    a\n"
+        "    \n"
+        "    b\n"
+        "  result: start_line=1 total_lines=1\n"
+        f"  output: {'y' * 117}...\n"
+        "\n"
+        "step=5 call_id=c-spaces status=ok offset=0 limit=0\n"
+        "  path:   tests  \n"
+        "  result: start_line=0 end_line=0 total_lines=0 truncated=false\n"
+        "  output: " + (" " * 6) + "\n"
+        "\n"
+        "step=6 call_id=c-plain status=ok\n"
+        "  path: p\n"
+        "\n"
+        "step=-1 call_id=c-trunc-false status=unpaired offset=-3\n"
+        "  path: dir\n"
+        "  result: start_line=2 end_line=2 total_lines=8 truncated=false\n"
+        "\n"
+        "step=7 call_id=  status= limit=9\n"
+        "  path:\n"
+        "    \n"
+        "    \n"
+        "  result: start_line=1 end_line=1 total_lines=4 truncated=true\n"
+        "  output: 你好\n"
+    )
+    over_block = skipped.split("call_id=c-over", 1)[1].split("call_id=c-spaces", 1)[0]
+    assert f"{'y' * 117}..." in over_block
+    assert "y" * 118 not in over_block
+    assert "result:" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+    assert "offset=" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
     assert "result:" not in skipped.split("call_id=c-plain", 1)[1].split("call_id=c-trunc-false", 1)[0]
     assert "truncated=true" in skipped
     assert "truncated=false" in skipped

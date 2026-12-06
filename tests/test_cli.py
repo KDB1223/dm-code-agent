@@ -14,6 +14,7 @@ from dm_agent.present import (
     format_lint,
     format_patch,
     format_pytest,
+    format_reads,
     format_search,
     format_shell,
     format_timing,
@@ -29,6 +30,7 @@ from dm_agent.session import (
     session_lint,
     session_patch,
     session_pytest,
+    session_reads,
     session_search,
     session_shell,
     session_timing,
@@ -651,7 +653,7 @@ def test_sessions_help_lists_failures(capsys) -> None:
     assert caught.value.code == 0
     help_text = capsys.readouterr().out
     assert (
-        "{list,show,stats,changes,patch,files,tools,failures,timing,shell,pytest,search,lint,compare,replay,html}"
+        "{list,show,stats,changes,patch,files,tools,failures,timing,shell,pytest,search,lint,reads,compare,replay,html}"
         in help_text
     )
     assert "Tools are not executed and the model is not called." in " ".join(help_text.split())
@@ -2601,4 +2603,495 @@ def test_lint_errors_match_sibling_commands(monkeypatch, tmp_path: Path, capsys)
     assert lint_exit.value.code == stats_exit.value.code == 2
     assert lint_err.strip().splitlines()[-1].replace("lint", "stats") == stats_err.strip().splitlines()[-1]
     assert "the following arguments are required: session_id" in lint_err
+    assert "the following arguments are required: session_id" in stats_err
+
+
+def test_sessions_help_lists_reads(capsys) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["sessions", "--help"])
+    assert caught.value.code == 0
+    parent = capsys.readouterr().out
+    folded = " ".join(parent.split())
+    assert "reads" in parent
+    assert "read_file" in folded
+    assert "Only reads the JSONL." in folded
+    assert "Does not run read_file or call a model." in folded
+    assert (
+        "List every read_file call recorded in the log, including successes and failures."
+        in folded
+    )
+    assert (
+        "{list,show,stats,changes,patch,files,tools,failures,timing,shell,pytest,search,lint,reads,compare,replay,html}"
+        in parent
+    )
+
+    with pytest.raises(SystemExit) as reads_help:
+        main(["sessions", "reads", "--help"])
+    assert reads_help.value.code == 0
+    text = capsys.readouterr().out
+    folded = " ".join(text.split())
+    assert "Only reads the JSONL." in folded
+    assert "Does not run read_file or call a model." in folded
+    assert "read_file" in folded
+    assert (
+        "List every read_file call recorded in the log, including successes and failures."
+        in folded
+    )
+    assert "--json" in text
+    assert "--workspace" in text
+    assert "--config" in text
+    assert "--log-dir" in text
+
+    with pytest.raises(SystemExit) as bare:
+        main(["sessions"])
+    assert bare.value.code == 0
+    assert "reads" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as choice:
+        main(["sessions", "help"])
+    assert choice.value.code == 2
+    assert "reads" in capsys.readouterr().err
+
+
+def test_reads_json_is_offline_and_matches_helper(monkeypatch, tmp_path: Path, capsys) -> None:
+    import ast
+    import os
+
+    import dm_agent.tools.files as files_mod
+
+    _isolate(monkeypatch, tmp_path)
+    log = _sample_log(tmp_path)
+    normal = "src/你好.py  lines 1-2 of 2\n     1|def add(a, b):\n     2|    return a - b"
+    truncated = (
+        "pkg/a.py  lines 1-1 of 5\n"
+        "     1|alpha\n"
+        "...[4 more lines; raise offset or limit]"
+    )
+    log.append(
+        kind="tool_call",
+        step=3,
+        tool="read_file",
+        call_id="c-ok",
+        arguments={"path": "src/你好.py", "offset": 1, "limit": 2},
+    )
+    log.append(
+        kind="tool_result",
+        step=3,
+        tool="read_file",
+        call_id="c-ok",
+        ok=True,
+        output=normal,
+    )
+    log.append(
+        kind="tool_call",
+        step=4,
+        tool="read_file",
+        call_id="c-bad",
+        arguments={"path": "missing.py", "offset": True, "limit": "400"},
+    )
+    log.append(
+        kind="tool_result",
+        step=4,
+        tool="read_file",
+        call_id="c-bad",
+        ok=False,
+        output="Not a file: missing.py",
+    )
+    log.append(
+        kind="tool_call",
+        step=5,
+        tool="read_file",
+        call_id="c-trunc",
+        arguments={"path": "pkg/a.py", "offset": 1, "limit": 1},
+    )
+    log.append(
+        kind="tool_result",
+        step=5,
+        tool="read_file",
+        call_id="c-trunc",
+        ok=True,
+        output=truncated,
+    )
+    log.append(
+        kind="tool_call",
+        step=6,
+        tool="run_pytest",
+        call_id="c-py",
+        arguments={"path": "tests"},
+    )
+    log.append(
+        kind="tool_result",
+        step=6,
+        tool="run_pytest",
+        call_id="c-py",
+        ok=False,
+        output="SHOULD-NOT-LIST",
+    )
+    log.append(
+        kind="tool_call",
+        step=7,
+        tool="run_shell",
+        call_id="c-shell",
+        arguments={"command": "echo SHOULD-NOT-LIST"},
+    )
+    log.append(
+        kind="tool_result",
+        step=7,
+        tool="run_shell",
+        call_id="c-shell",
+        ok=True,
+        output=normal,
+    )
+    log.append(
+        kind="tool_call",
+        step=8,
+        tool="search",
+        call_id="c-search",
+        arguments={"pattern": "SHOULD-NOT-SEARCH"},
+    )
+    log.append(
+        kind="tool_result",
+        step=8,
+        tool="search",
+        call_id="c-search",
+        ok=True,
+        output=normal,
+    )
+    log.append(
+        kind="tool_call",
+        step=9,
+        tool="lint_python",
+        call_id="c-lint",
+        arguments={"path": "app.py"},
+    )
+    log.append(
+        kind="tool_call",
+        step=9,
+        tool="read_file ",
+        call_id="c-space-name",
+        arguments={"path": "ignored-space"},
+    )
+    log.append(
+        kind="tool_call",
+        step=9,
+        tool="Read_file",
+        call_id="c-case",
+        arguments={"path": "ignored-case"},
+    )
+    log.append(
+        kind="tool_call",
+        step=9,
+        tool="read",
+        call_id="c-short",
+        arguments={"path": "ignored-read"},
+    )
+    log.append(
+        kind="tool_call",
+        step=10,
+        tool="read_file",
+        call_id="c-open",
+        arguments={"path": "./src/../open.py", "offset": 5},
+    )
+
+    real_parse = ast.parse
+    real_walk = os.walk
+    real_read_bytes = Path.read_bytes
+
+    def boom(*args, **kwargs):
+        raise AssertionError("reads inventory must not run read_file or call the model")
+
+    def _reads_frame() -> bool:
+        import traceback
+
+        for frame in traceback.extract_stack():
+            path = frame.filename.replace("\\", "/")
+            if path.endswith("dm_agent/tools/files.py"):
+                return True
+            if frame.name in {"session_reads", "_parse_reads_header", "cmd_reads"}:
+                return True
+        return False
+
+    def guarded_parse(*args, **kwargs):
+        if _reads_frame():
+            raise AssertionError("reads inventory must not parse Python")
+        return real_parse(*args, **kwargs)
+
+    def guarded_walk(*args, **kwargs):
+        if _reads_frame():
+            raise AssertionError("reads inventory must not walk the filesystem")
+        return real_walk(*args, **kwargs)
+
+    def guarded_read_bytes(self, *args, **kwargs):
+        if _reads_frame():
+            raise AssertionError("reads inventory must not read the workspace file")
+        return real_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(files_mod, "read_file", boom)
+    monkeypatch.setattr(ast, "parse", guarded_parse)
+    monkeypatch.setattr(os, "walk", guarded_walk)
+    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+    monkeypatch.setattr("dm_agent.cli.build_registry", boom)
+    monkeypatch.setattr("dm_agent.cli.Agent", boom)
+    monkeypatch.setattr("dm_agent.cli.OpenAICompatibleLLM", boom)
+
+    try:
+        assert main(["sessions", "reads", log.session_id[:12], "--workspace", str(tmp_path), "--json"]) == 0
+        first = capsys.readouterr().out
+        assert main(["sessions", "reads", log.session_id, "--workspace", str(tmp_path), "--json"]) == 0
+        second = capsys.readouterr().out
+        assert main(["sessions", "reads", log.session_id, "--workspace", str(tmp_path)]) == 0
+        text = capsys.readouterr().out
+        empty = log.path.parent / "20261108T100800Z-empty.jsonl"
+        empty.write_text("", encoding="utf-8")
+        assert main(["sessions", "reads", empty.stem, "--workspace", str(tmp_path), "--json"]) == 0
+        empty_out = capsys.readouterr().out
+        assert main(["sessions", "reads", empty.stem, "--workspace", str(tmp_path)]) == 0
+        empty_text = capsys.readouterr().out
+        other = SessionLog.create(log.path.parent)
+        other.append(
+            kind="tool_call",
+            step=1,
+            tool="run_pytest",
+            call_id="c-only-pytest",
+            arguments={"path": "tests"},
+        )
+        other.append(
+            kind="tool_result",
+            step=1,
+            tool="run_pytest",
+            call_id="c-only-pytest",
+            ok=False,
+            output="failed",
+        )
+        other.append(
+            kind="tool_call",
+            step=2,
+            tool="lint_python",
+            call_id="c-only-lint",
+            arguments={"path": "app.py"},
+        )
+        other.append(
+            kind="tool_call",
+            step=3,
+            tool="search",
+            call_id="c-only-search",
+            arguments={"pattern": "x"},
+        )
+        assert main(["sessions", "reads", other.session_id, "--workspace", str(tmp_path), "--json"]) == 0
+        other_out = capsys.readouterr().out
+        custom = tmp_path / "custom-logs"
+        custom_log = SessionLog.create(custom)
+        custom_log.append(
+            kind="tool_call",
+            step=1,
+            tool="read_file",
+            call_id="c-custom",
+            arguments={"path": "../secret", "offset": 0, "limit": 1.0},
+        )
+        custom_log.append(
+            kind="tool_result",
+            step=1,
+            tool="read_file",
+            call_id="c-custom",
+            ok=False,
+            output="Refused: path is outside the workspace",
+        )
+        assert (
+            main(
+                [
+                    "sessions",
+                    "reads",
+                    custom_log.session_id,
+                    "--workspace",
+                    str(tmp_path),
+                    "--log-dir",
+                    str(custom),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        custom_out = capsys.readouterr().out
+    finally:
+        monkeypatch.setattr(os, "walk", real_walk)
+        monkeypatch.setattr(ast, "parse", real_parse)
+        monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
+
+    assert first == second
+    expected = session_reads(load_events(log.path), session_id=log.session_id)
+    assert first == json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+    payload = json.loads(first)
+    assert payload["session_id"] == log.session_id
+    assert payload["n"] == 5
+    assert payload["n_ok"] == 3
+    assert payload["n_failed"] == 1
+    assert payload["n_unpaired"] == 1
+    assert [item["call_id"] for item in payload["calls"]] == [
+        "c1",
+        "c-ok",
+        "c-bad",
+        "c-trunc",
+        "c-open",
+    ]
+    assert payload["calls"][0]["path"] == "a.py"
+    assert payload["calls"][0]["status"] == "ok"
+    assert payload["calls"][0]["offset"] is None
+    assert payload["calls"][0]["limit"] is None
+    assert payload["calls"][0]["start_line"] is None
+    assert payload["calls"][0]["output"] == "print(1)"
+    assert payload["calls"][1]["path"] == "src/你好.py"
+    assert payload["calls"][1]["status"] == "ok"
+    assert payload["calls"][1]["offset"] == 1
+    assert payload["calls"][1]["limit"] == 2
+    assert payload["calls"][1]["start_line"] == 1
+    assert payload["calls"][1]["end_line"] == 2
+    assert payload["calls"][1]["total_lines"] == 2
+    assert payload["calls"][1]["truncated"] is False
+    assert payload["calls"][1]["output"] == normal
+    assert "你好" in payload["calls"][1]["path"]
+    assert payload["calls"][2]["status"] == "failed"
+    assert payload["calls"][2]["path"] == "missing.py"
+    assert payload["calls"][2]["offset"] is None
+    assert payload["calls"][2]["limit"] is None
+    assert payload["calls"][2]["output"] == "Not a file: missing.py"
+    assert payload["calls"][2]["start_line"] is None
+    assert payload["calls"][2]["end_line"] is None
+    assert payload["calls"][2]["total_lines"] is None
+    assert payload["calls"][2]["truncated"] is None
+    assert payload["calls"][3]["status"] == "ok"
+    assert payload["calls"][3]["start_line"] == 1
+    assert payload["calls"][3]["end_line"] == 1
+    assert payload["calls"][3]["total_lines"] == 5
+    assert payload["calls"][3]["truncated"] is True
+    assert payload["calls"][3]["output"] == truncated
+    assert payload["calls"][4]["status"] == "unpaired"
+    assert payload["calls"][4]["path"] == "./src/../open.py"
+    assert payload["calls"][4]["offset"] == 5
+    assert payload["calls"][4]["limit"] is None
+    assert payload["calls"][4]["output"] is None
+    assert payload["calls"][4]["start_line"] is None
+    assert "c-py" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-shell" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-search" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-lint" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-space-name" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-case" not in [item["call_id"] for item in payload["calls"]]
+    assert "c-short" not in [item["call_id"] for item in payload["calls"]]
+    assert "SHOULD-NOT-LIST" not in first
+    assert "SHOULD-NOT-SEARCH" not in first
+    assert "ignored-space" not in first
+    assert "你好" in first
+    assert "\\u" not in first
+    assert not (tmp_path / "a.py").exists()
+    assert not (tmp_path / "src").exists()
+    assert not (tmp_path / "pkg").exists()
+
+    assert text == f"file {log.path}\n" + format_reads(expected)
+    assert "reads calls=5 ok=3 failed=1 unpaired=1" in text
+    assert "src/你好.py" in text
+    assert "status=failed" in text
+    assert "Not a file: missing.py" in text
+    assert "result: start_line=1 end_line=2 total_lines=2 truncated=false" in text
+    assert "result: start_line=1 end_line=1 total_lines=5 truncated=true" in text
+    assert "./src/../open.py" in text
+
+    empty_payload = json.loads(empty_out)
+    assert empty_payload["session_id"] == empty.stem
+    assert empty_payload["n"] == 0
+    assert empty_payload["n_ok"] == 0
+    assert empty_payload["n_failed"] == 0
+    assert empty_payload["n_unpaired"] == 0
+    assert empty_payload["calls"] == []
+    assert "reads calls=0 ok=0 failed=0 unpaired=0" in empty_text
+
+    other_payload = json.loads(other_out)
+    assert other_payload["n"] == 0
+    assert other_payload["calls"] == []
+
+    custom_payload = json.loads(custom_out)
+    assert custom_payload["n"] == 1
+    assert custom_payload["n_failed"] == 1
+    assert custom_payload["calls"][0]["path"] == "../secret"
+    assert custom_payload["calls"][0]["offset"] == 0
+    assert custom_payload["calls"][0]["limit"] is None
+    assert custom_payload["calls"][0]["status"] == "failed"
+    assert custom_payload["calls"][0]["start_line"] is None
+    assert custom_payload["calls"][0]["end_line"] is None
+    assert custom_payload["calls"][0]["total_lines"] is None
+    assert custom_payload["calls"][0]["truncated"] is None
+    assert custom_payload["calls"][0]["output"] == "Refused: path is outside the workspace"
+
+
+def test_reads_errors_match_sibling_commands(monkeypatch, tmp_path: Path, capsys) -> None:
+    _isolate(monkeypatch, tmp_path)
+
+    assert main(["sessions", "reads", "missing", "--workspace", str(tmp_path)]) == 1
+    reads_err = capsys.readouterr().err
+    assert main(["sessions", "stats", "missing", "--workspace", str(tmp_path)]) == 1
+    assert reads_err == capsys.readouterr().err
+    assert reads_err == "error: session not found: missing\n"
+
+    log_dir = tmp_path / ".dm-agent" / "sessions"
+    log_dir.mkdir(parents=True)
+    for suffix in ("aaa111", "aaa222"):
+        path = log_dir / f"20260101T000000Z-{suffix}.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "ts": "2026-01-01T00:00:00.000Z",
+                    "session_id": path.stem,
+                    "seq": 1,
+                    "step": 0,
+                    "kind": "session_start",
+                    "task": suffix,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    assert main(["sessions", "reads", "20260101T000000Z-aaa", "--workspace", str(tmp_path)]) == 1
+    reads_err = capsys.readouterr().err
+    assert main(["sessions", "show", "20260101T000000Z-aaa", "--workspace", str(tmp_path)]) == 1
+    assert reads_err == capsys.readouterr().err
+    assert "ambiguous" in reads_err
+
+    assert main(["sessions", "reads", "bad/id", "--workspace", str(tmp_path)]) == 1
+    reads_err = capsys.readouterr().err
+    assert main(["sessions", "stats", "bad/id", "--workspace", str(tmp_path)]) == 1
+    assert reads_err == capsys.readouterr().err
+    assert "invalid session id" in reads_err
+
+    assert main(["sessions", "reads", ".hidden", "--workspace", str(tmp_path)]) == 1
+    reads_err = capsys.readouterr().err
+    assert main(["sessions", "files", ".hidden", "--workspace", str(tmp_path)]) == 1
+    assert reads_err == capsys.readouterr().err
+
+    missing_cfg = tmp_path / "missing.toml"
+    assert (
+        main(
+            [
+                "sessions",
+                "reads",
+                "missing",
+                "--config",
+                str(missing_cfg),
+                "--workspace",
+                str(tmp_path),
+            ]
+        )
+        == 2
+    )
+    assert "not found" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as reads_exit:
+        main(["sessions", "reads", "--workspace", str(tmp_path)])
+    reads_err = capsys.readouterr().err
+    with pytest.raises(SystemExit) as stats_exit:
+        main(["sessions", "stats", "--workspace", str(tmp_path)])
+    stats_err = capsys.readouterr().err
+    assert reads_exit.value.code == stats_exit.value.code == 2
+    assert reads_err.strip().splitlines()[-1].replace("reads", "stats") == stats_err.strip().splitlines()[-1]
+    assert "the following arguments are required: session_id" in reads_err
     assert "the following arguments are required: session_id" in stats_err
