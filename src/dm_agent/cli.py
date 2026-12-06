@@ -21,6 +21,7 @@ from dm_agent.present import (
     format_lint,
     format_patch,
     format_pytest,
+    format_reads,
     format_search,
     format_shell,
     format_stats,
@@ -40,6 +41,7 @@ from dm_agent.session import (
     session_lint,
     session_patch,
     session_pytest,
+    session_reads,
     session_search,
     session_shell,
     session_stats,
@@ -233,6 +235,20 @@ def build_parser() -> argparse.ArgumentParser:
     lint_cmd.add_argument("session_id", help="Session id or a unique prefix.")
     lint_cmd.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
     lint_cmd.set_defaults(handler=cmd_lint)
+
+    reads_help = (
+        "List every read_file call recorded in the log, including successes and failures. "
+        "Only reads the JSONL. Does not run read_file or call a model."
+    )
+    reads_cmd = session_sub.add_parser(
+        "reads",
+        parents=[common],
+        help=reads_help,
+        description=reads_help,
+    )
+    reads_cmd.add_argument("session_id", help="Session id or a unique prefix.")
+    reads_cmd.add_argument("--json", action="store_true", help="Print the inventory as JSON.")
+    reads_cmd.set_defaults(handler=cmd_reads)
 
     compare = session_sub.add_parser(
         "compare",
@@ -479,6 +495,18 @@ def cmd_lint(args: argparse.Namespace) -> int:
         return 0
     print(f"file {path}")
     sys.stdout.write(format_lint(payload))
+    return 0
+
+
+def cmd_reads(args: argparse.Namespace) -> int:
+    """Print read_file calls recorded in the log. read_file is not run and the model is not called."""
+    path = _session_path(args)
+    payload = session_reads(load_events(path), session_id=path.stem)
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(f"file {path}")
+    sys.stdout.write(format_reads(payload))
     return 0
 
 

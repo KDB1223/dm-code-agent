@@ -779,6 +779,116 @@ def format_lint(payload: dict[str, Any]) -> str:
     return head + "\n" + "\n\n".join(blocks) + "\n"
 
 
+def _reads_int_text(value: Any) -> str | None:
+    """Decimal text for a logged int. Bools, floats, and other types are omitted."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return str(value)
+
+
+def _reads_result_line(item: dict[str, Any]) -> str | None:
+    """The ``result:`` line, or None when ``start_line`` was not parsed.
+
+    ``start_line`` must be an int. Bools are not ints. ``end_line`` and
+    ``total_lines`` are appended only when they are ints and not bools,
+    including a recorded 0. ``truncated`` is appended only when it is a
+    bool.
+    """
+    start = item.get("start_line")
+    if isinstance(start, bool) or not isinstance(start, int):
+        return None
+    parts = [f"result: start_line={start}"]
+    end = item.get("end_line")
+    if isinstance(end, int) and not isinstance(end, bool):
+        parts.append(f"end_line={end}")
+    total = item.get("total_lines")
+    if isinstance(total, int) and not isinstance(total, bool):
+        parts.append(f"total_lines={total}")
+    truncated = item.get("truncated")
+    if isinstance(truncated, bool):
+        parts.append("truncated=true" if truncated else "truncated=false")
+    return "  " + " ".join(parts)
+
+
+def format_reads(payload: dict[str, Any]) -> str:
+    """Text for ``sessions reads``. Field order is fixed.
+
+    The first line names the session. A missing or non-string id is
+    ``(unknown)``. The next line is ``reads calls={n} ok={n_ok}
+    failed={n_failed} unpaired={n_unpaired}``. Counts come from the
+    payload. A bool or other non-int count is printed as 0. Zero calls
+    are those two lines and a trailing newline, with no extra blank line.
+
+    Otherwise a blank line, then one block per call in payload order.
+    Blocks are separated by one blank line, and a trailing newline
+    follows the last block. A non-list ``calls`` value is empty. An
+    entry that is not a dict is skipped. The summary counts are not
+    recomputed from the blocks.
+
+    A block starts with ``step={step} call_id={call_id} status={status}``.
+    A missing step is ``step=?``. A null call id is ``call_id=(none)``.
+    A logged ``offset`` or ``limit`` is appended when it is an int and
+    not a bool. The path follows. A null path is ``path: (none)``. A
+    string path is printed as recorded, including an empty or
+    whitespace-only string. A path that contains a newline is indented
+    the same way ``format_pytest`` indents a path. The ``result:`` line
+    is omitted when ``start_line`` is null. An output line is printed
+    only when ``output`` is a string, including an empty string. That
+    line is a one-line preview, not the full text.
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+    session_id = _search_session_id(payload.get("session_id"))
+    n = _shell_count(payload.get("n", 0))
+    n_ok = _shell_count(payload.get("n_ok", 0))
+    n_failed = _shell_count(payload.get("n_failed", 0))
+    n_unpaired = _shell_count(payload.get("n_unpaired", 0))
+    head = (
+        f"session {session_id}\n"
+        f"reads calls={n} ok={n_ok} failed={n_failed} unpaired={n_unpaired}\n"
+    )
+    raw_calls = payload.get("calls")
+    calls = raw_calls if isinstance(raw_calls, list) else []
+    blocks: list[str] = []
+    for item in calls:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status", "")
+        if not isinstance(status, str):
+            status = ""
+        header = (
+            f"step={_shell_step(item.get('step'))} "
+            f"call_id={_shell_call_id(item.get('call_id'))} "
+            f"status={status}"
+        )
+        offset = _reads_int_text(item.get("offset"))
+        if offset is not None:
+            header += f" offset={offset}"
+        limit = _reads_int_text(item.get("limit"))
+        if limit is not None:
+            header += f" limit={limit}"
+        lines = [header]
+        path = item.get("path")
+        if isinstance(path, str):
+            lines.extend(_pytest_text_lines("path", path))
+        else:
+            lines.append("  path: (none)")
+        result = _reads_result_line(item)
+        if result is not None:
+            lines.append(result)
+        output = item.get("output")
+        if isinstance(output, str):
+            preview = _shell_output_preview(output)
+            if preview == "":
+                lines.append("  output:")
+            else:
+                lines.append(f"  output: {preview}")
+        blocks.append("\n".join(lines))
+    if not blocks:
+        return head
+    return head + "\n" + "\n\n".join(blocks) + "\n"
+
+
 def _compare_int(value: Any) -> int:
     """Integer count from a comparison payload. Bools and other types are 0."""
     if isinstance(value, bool) or not isinstance(value, int):
