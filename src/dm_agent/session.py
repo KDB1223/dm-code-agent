@@ -1593,6 +1593,202 @@ def session_reads(events: list[dict[str, Any]], *, session_id: str = "") -> dict
     }
 
 
+_DIRS_COUNT_SUFFIX = " entries"
+_DIRS_NOTE_PREFIX = "...["
+_DIRS_NOTE_SUFFIX = " more entries]"
+
+
+def _unparsed_dirs() -> dict[str, Any]:
+    """Parsed directory fields when the output has no structured header."""
+    return {
+        "entries": None,
+        "truncated": None,
+    }
+
+
+def _dir_header_count(line: str) -> int | None:
+    """Copy ``<text>  <count> entries`` from one header line.
+
+    The separator before the count is two spaces. The count is ASCII
+    digits only, then `` entries`` through the end of the line. The text
+    before the separator is not stored. A recorded 0 stays 0. Anything
+    else, including one space, a trailing word, or a non-digit, is not
+    this shape.
+    """
+    if not line.endswith(_DIRS_COUNT_SUFFIX):
+        return None
+    head = line[: -len(_DIRS_COUNT_SUFFIX)]
+    idx = head.rfind("  ")
+    if idx < 0:
+        return None
+    digits = head[idx + 2 :]
+    if not _ascii_digits(digits):
+        return None
+    return int(digits)
+
+
+def _dir_more_entries_note(line: str) -> bool:
+    """True when ``line`` is exactly ``...[N more entries]``.
+
+    N is one or more ASCII digits. The digits are checked and not stored.
+    A listing row that merely contains those words is not this note.
+    """
+    if not line.startswith(_DIRS_NOTE_PREFIX) or not line.endswith(_DIRS_NOTE_SUFFIX):
+        return False
+    digits = line[len(_DIRS_NOTE_PREFIX) : -len(_DIRS_NOTE_SUFFIX)]
+    return _ascii_digits(digits)
+
+
+def _parse_dirs_header(output: str) -> dict[str, Any]:
+    """Copy the structured ``list_dir`` header, or leave every field null.
+
+    The header is the first line, split on ``\\n`` only. A trailing
+    newline is not required. That line must be ``<text>  <count> entries``:
+    two spaces before the count, then ASCII digits, then `` entries``
+    through the end of the line. The text before the two spaces is not
+    copied. The path on the inventory comes from the logged arguments,
+    not from this line. A recorded 0 stays 0.
+
+    Anything else leaves every parsed field null. That includes a
+    refusal, ``Not a directory``, ``path must be a string``,
+    ``max_entries must be >= 1``, a header buried under another line,
+    and a non-string output (the caller does not pass those in). Counts
+    are not guessed from later listing rows. Rows are not classified as
+    file, dir, or link.
+
+    When the first line matches, ``truncated`` is true only if a later
+    line is exactly ``...[N more entries]`` with N ASCII digits.
+    Otherwise ``truncated`` is false. The note's N is not stored and is
+    not used as an entry count. A note that is only inside a listing
+    row does not count.
+    """
+    lines = output.split("\n")
+    count = _dir_header_count(lines[0]) if lines else None
+    if count is None:
+        return _unparsed_dirs()
+    truncated = any(_dir_more_entries_note(line) for line in lines[1:])
+    return {
+        "entries": count,
+        "truncated": truncated,
+    }
+
+
+def session_dirs(events: list[dict[str, Any]], *, session_id: str = "") -> dict[str, Any]:
+    """List every logged ``list_dir`` call in log order.
+
+    Only a ``tool_call`` whose ``tool`` is exactly ``list_dir`` is
+    included. ``read_file``, ``write_file``, ``edit_file``, ``search``,
+    ``lint_python``, ``run_pytest``, ``run_shell``, and any other name
+    are ignored, including ``list_dir `` (trailing space), ``List_dir``,
+    ``listdir``, and ``tool: null``. A ``tool_result`` with no matching
+    call does not invent a row. ``error``, ``final``, and thoughts are
+    ignored.
+
+    Pairing matches ``_tool_result_ok``: the last ``tool_result`` whose
+    ``call_id`` is a non-empty string supplies ``ok`` and ``output``.
+    A later result replaces an earlier one for that id. A result that
+    appears before the call still pairs, because the scan covers the
+    whole log. Two calls that share an id both use that last result.
+
+    ``status`` is ``ok`` when the call id is a non-empty string and that
+    last result has ``ok`` true. ``status`` is ``failed`` when the id is
+    a non-empty string and a paired result exists whose ``ok`` is not
+    true, including numeric 1 and a refusal. ``status`` is ``unpaired``
+    when the id is missing, not a string, or empty, or when no result
+    shares it. There is no fourth status. Words such as ``Refused`` or
+    ``Not a directory`` in the output do not override this pairing status.
+
+    ``step`` is the integer step, including 0 and negatives. Bools and
+    other types are null. ``call_id`` is the recorded id when it is a
+    non-empty string, and null otherwise. A whitespace-only id such as
+    ``" "`` is kept. ``path`` is ``arguments.path`` when that value is a
+    string, including empty or whitespace-only. It is not stripped,
+    resolved, or rewritten. A missing ``arguments`` object, a non-dict,
+    or a non-string path is null. The tool default ``"."`` is not filled
+    in. ``max_entries`` is copied only when it is an int and not a bool.
+    Floats, bools, and strings are null. The tool default 200 is not
+    filled in. A recorded 0 stays 0.
+
+    ``output`` is the last paired result's ``output`` when that value is
+    a string, including empty, and null otherwise. A later non-string
+    output for the same id makes ``output`` null. An unpaired call has
+    null output.
+
+    When ``output`` is a string, ``entries`` and ``truncated`` come from
+    ``_parse_dirs_header``. Otherwise those fields are null. A parsed 0
+    is a real recorded 0. Unknown is null, never 0.
+
+    ``n`` is the number of listed calls. ``n_ok``, ``n_failed``, and
+    ``n_unpaired`` count those pairing statuses and partition ``n``.
+    There is no filter. ``session_id`` is the first non-empty string id
+    in the log, or the provided ``session_id`` when the log has none.
+
+    This reads the events only. It does not execute ``list_dir``,
+    construct the tool registry, call a model, or read or diff the
+    workspace.
+    """
+    result_ok = _tool_result_ok(events)
+    last_output: dict[str, Any] = {}
+    for event in events:
+        if event.get("kind") != "tool_result":
+            continue
+        raw_id = event.get("call_id")
+        if isinstance(raw_id, str) and raw_id:
+            last_output[raw_id] = event.get("output")
+
+    calls: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("kind") != "tool_call":
+            continue
+        if event.get("tool") != "list_dir":
+            continue
+        raw_call_id = event.get("call_id")
+        call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
+        arguments = event.get("arguments")
+        path = None
+        max_entries = None
+        if isinstance(arguments, dict):
+            raw_path = arguments.get("path")
+            if isinstance(raw_path, str):
+                path = raw_path
+            raw_max = arguments.get("max_entries")
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool):
+                max_entries = raw_max
+        if call_id is not None and call_id in result_ok:
+            status = "ok" if result_ok[call_id] else "failed"
+            output = last_output.get(call_id)
+            if not isinstance(output, str):
+                output = None
+        else:
+            status = "unpaired"
+            output = None
+        parsed = _parse_dirs_header(output) if isinstance(output, str) else _unparsed_dirs()
+        calls.append(
+            {
+                "step": _event_step(event),
+                "call_id": call_id,
+                "path": path,
+                "max_entries": max_entries,
+                "status": status,
+                "entries": parsed["entries"],
+                "truncated": parsed["truncated"],
+                "output": output,
+            }
+        )
+
+    n_ok = sum(call["status"] == "ok" for call in calls)
+    n_failed = sum(call["status"] == "failed" for call in calls)
+    n_unpaired = sum(call["status"] == "unpaired" for call in calls)
+    return {
+        "session_id": _first_session_id(events, session_id),
+        "n": len(calls),
+        "n_ok": n_ok,
+        "n_failed": n_failed,
+        "n_unpaired": n_unpaired,
+        "calls": calls,
+    }
+
+
 def _recorded_lines(text: str) -> tuple[list[str], bool]:
     """Split ``text`` on ``\\n`` and report whether it ends with a newline.
 

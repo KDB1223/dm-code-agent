@@ -12,7 +12,7 @@
 - **ReAct 循环。** 计划，调用工具，读取观察，重复，直到最终回答或达到步数上限。
 - **工作区工具。** 读、写、精确替换、列目录、搜索。Shell 会拒绝指向项目之外的路径。
 - **课程工具。** `lint_python` 报告语法错误、裸 `except`、残留的 `breakpoint()`。`run_pytest` 返回结构化的通过/失败计数。
-- **审计日志。** `.dm-agent/sessions/` 下的追加 JSONL，支持 `list`、`show`、`stats`、`changes`、`patch`、`files`、`tools`、`failures`、`timing`、`shell`、`pytest`、`search`、`lint`、`reads`、`compare`，以及不重新执行工具的干跑 `replay`。
+- **审计日志。** `.dm-agent/sessions/` 下的追加 JSONL，支持 `list`、`show`、`stats`、`changes`、`patch`、`files`、`tools`、`failures`、`timing`、`shell`、`pytest`、`search`、`lint`、`reads`、`dirs`、`compare`，以及不重新执行工具的干跑 `replay`。
 - **离线评测。** 三个小题配有黄金检查。不需要 API key，`python -m evals.run` 应输出 `score 3/3`。
 
 **Topics:** `coding-agent` `react` `auditability` `local-first` `llm` `education`
@@ -84,6 +84,7 @@ python -m dm_agent sessions pytest SESSION_ID --workspace examples/demo_workspac
 python -m dm_agent sessions search SESSION_ID --workspace examples/demo_workspace
 python -m dm_agent sessions lint SESSION_ID --workspace examples/demo_workspace
 python -m dm_agent sessions reads SESSION_ID --workspace examples/demo_workspace
+python -m dm_agent sessions dirs SESSION_ID --workspace examples/demo_workspace
 python -m dm_agent sessions compare SESSION_A SESSION_B --workspace examples/demo_workspace
 python -m dm_agent sessions replay SESSION_ID --workspace examples/demo_workspace
 ```
@@ -111,6 +112,8 @@ python -m dm_agent sessions replay SESSION_ID --workspace examples/demo_workspac
 `lint` 只读同一份 JSONL，按日志顺序列出每一次 `lint_python` 调用，包括成功的调用。`tools` 只按工具名计数，不显示路径和结构化的 lint 头。`failures` 列出的是所有工具的失败调用，不是完整的 lint 历史。每条包含 step、call id、记下的 `arguments.path`（是字符串时按原文保留，包括空字符串和只有空白的字符串；没有 path 时为 null，也不用工具默认路径 `.` 填上）、配对状态，以及配对结果的输出。状态为 `ok` 表示最后一个相同 `call_id` 的 `tool_result` 里 `ok` 为 true；`failed` 表示有配对结果且 `ok` 不是 true；`unpaired` 表示没有 call id，或没有共享该 id 的结果。一次 lint 如果跑完并发现了问题，配对状态是 `failed`，因为 `lint_python` 在有问题时记下的 `ok` 是 false，即使结果头写的是 `status: fail`。配对输出如果是字符串，且前三行正好是 `status: ` 加记下的记号、`files: ` 加纯数字、`issues: ` 加纯数字，则 `lint_status`、`files`、`issues` 从该头复制，记号按原文保留，记下的 0 仍然是 0。这三行成立时，紧接着的第四行如果正好是 `note: stopped after 200 files`，`truncated` 为 true，否则为 false；不会到后面的问题行里再找这句说明。前三行对不上时，这些字段保持 null：被拒绝、`path must be a string`、`Path not found`、`Not a Python file`、单独的 `No Python files found.`、埋在其他行下面的头，或正文里的 `path:line:col: code: message`，都不会被当成计数。其他工具忽略。不需要 API key，不会调用模型、重新执行 lint，或对照工作区。空日志、没有 `lint_python` 的日志、未配对的调用和失败的调用仍然退出 0。加上 `--json` 时输出同一份清单的 JSON，其中包含完整的输出字符串。
 
 `reads` 只读同一份 JSONL，按日志顺序列出每一次 `read_file` 调用，包括成功的调用。`files` 只按路径计数。`tools` 只按工具名计数，不显示 offset、limit 和结构化的行范围头。`failures` 列出的是所有工具的失败调用，不是完整的读取历史。每条包含 step、call id、记下的 `arguments.path`（是字符串时按原文保留，包括空字符串和只有空白的字符串；没有 path 时为 null，也不解析或改写路径）、记下的整数 `arguments.offset` 和 `arguments.limit`（布尔值、浮点数和其他非整数不算，也不用工具默认的 offset 1 和 limit 400 填上）、配对状态，以及配对结果的输出。状态为 `ok` 表示最后一个相同 `call_id` 的 `tool_result` 里 `ok` 为 true；`failed` 表示有配对结果且 `ok` 不是 true；`unpaired` 表示没有 call id，或没有共享该 id 的结果。配对输出如果是字符串，且第一行是 `<文本>  lines <start>-<end> of <total>`（`lines` 前是两个空格，三段都是纯 ASCII 数字），则 `start_line`、`end_line`、`total_lines` 从该头复制，记下的 0 仍然是 0。头成立时，后面某一行如果正好是 `...[N more lines; raise offset or limit]`（N 为纯数字），`truncated` 为 true，否则为 false；不会根据编号正文去数行。第一行对不上时，这些字段保持 null：被拒绝、`Not a file`、`offset and limit must be >= 1`、二进制文件拒绝、越过文件末尾、埋在其他行下面的头，或非字符串输出，都不会被当成行号。其他工具忽略，包括 `write_file`、`edit_file`、`list_dir`、`search`、`lint_python`、`run_pytest`、`run_shell`，以及 `read_file `（末尾空格）、`Read_file`、`read`。不需要 API key，不会调用模型、重新执行 `read_file`，或去读工作区里的目标文件。空日志、没有 `read_file` 的日志、未配对的调用和失败的调用仍然退出 0。加上 `--json` 时输出同一份清单的 JSON，其中包含完整的输出字符串。
+
+`dirs` 只读同一份 JSONL，按日志顺序列出每一次 `list_dir` 调用，包括成功的调用。`list` 列出的是会话，不是目录调用。`files` 只按路径计数。`tools` 只按工具名计数，不显示 max_entries 和结构化的条目数头。`failures` 列出的是所有工具的失败调用，不是完整的列目录历史。每条包含 step、call id、记下的 `arguments.path`（是字符串时按原文保留，包括空字符串和只有空白的字符串；没有 path 时为 null，也不解析或改写路径，更不会填上工具默认的 `.`）、记下的整数 `arguments.max_entries`（布尔值、浮点数和其他非整数不算，也不用工具默认的 200 填上；记下的 0 仍然是 0）、配对状态，以及配对结果的输出。状态为 `ok` 表示最后一个相同 `call_id` 的 `tool_result` 里 `ok` 为 true；`failed` 表示有配对结果且 `ok` 不是 true；`unpaired` 表示没有 call id，或没有共享该 id 的结果。配对输出如果是字符串，且第一行是 `<文本>  <count> entries`（count 前是两个空格，count 是纯 ASCII 数字，然后是 ` entries` 直到行尾），则 `entries` 从该头复制，记下的 0 仍然是 0。头成立时，后面某一行如果正好是 `...[N more entries]`（N 为纯数字），`truncated` 为 true，否则为 false；不会根据后面的列表行去数条目，也不会把行分成 file、dir 或 link。第一行对不上时，这些字段保持 null：被拒绝、`Not a directory`、`path must be a string`、`max_entries must be >= 1`、埋在其他行下面的头，或非字符串输出，都不会被当成条目数。其他工具忽略，包括 `read_file`、`write_file`、`edit_file`、`search`、`lint_python`、`run_pytest`、`run_shell`，以及 `list_dir `（末尾空格）、`List_dir`、`listdir`。不需要 API key，不会调用模型、重新执行 `list_dir`，或去读工作区。空日志、没有 `list_dir` 的日志、未配对的调用和失败的调用仍然退出 0。加上 `--json` 时输出同一份清单的 JSON，其中包含完整的输出字符串。
 
 `compare` 只读同一目录里的两份 JSONL。第一个 id 是基线，第二个是候选，差值是候选减去基线：回合数、`failures` 会列出的失败条数、各工具调用次数，以及成功的 `edit_file` / `write_file` 记下的路径（只在基线、只在候选、或两边都有）。路径按日志原文比较，不做规范化。状态与 `list` 对这份可读日志给出的词相同（`open`、`final`、`max_steps` 或 `error`）。`ended_cleanly` 表示最后一个终止事件是不是 `final`，因此可能和状态不同。这不是当前工作区的 diff，也不是模型质量分。不需要 API key，不会调用模型或重新执行工具。两边不同，或其中一边没有干净结束，仍然退出 0。加上 `--json` 时只输出这份比较的 JSON。
 

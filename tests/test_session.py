@@ -6,6 +6,7 @@ from pathlib import Path
 from dm_agent.present import (
     format_changes,
     format_compare,
+    format_dirs,
     format_failures,
     format_files,
     format_inspection,
@@ -27,6 +28,7 @@ from dm_agent.session import (
     resolve_session_file,
     session_changes,
     session_compare,
+    session_dirs,
     session_failures,
     session_files,
     session_lint,
@@ -6585,6 +6587,748 @@ def test_session_reads_empty_events_and_format() -> None:
     assert "y" * 118 not in over_block
     assert "result:" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
     assert "offset=" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+    assert "result:" not in skipped.split("call_id=c-plain", 1)[1].split("call_id=c-trunc-false", 1)[0]
+    assert "truncated=true" in skipped
+    assert "truncated=false" in skipped
+
+
+def _dirs_row(
+    step,
+    call_id,
+    path,
+    max_entries,
+    status,
+    entries,
+    truncated,
+    output,
+) -> dict:
+    return {
+        "step": step,
+        "call_id": call_id,
+        "path": path,
+        "max_entries": max_entries,
+        "status": status,
+        "entries": entries,
+        "truncated": truncated,
+        "output": output,
+    }
+
+
+def test_session_dirs_lists_list_dir_calls_in_log_order(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    import dm_agent.tools.files as files_mod
+
+    monkeypatch.chdir(tmp_path)
+    real_walk = os.walk
+    real_iterdir = Path.iterdir
+    real_is_dir = Path.is_dir
+
+    def boom(*args, **kwargs):
+        raise AssertionError("session_dirs must not run list_dir")
+
+    def _dirs_frame() -> bool:
+        import traceback
+
+        for frame in traceback.extract_stack():
+            path = frame.filename.replace("\\", "/")
+            if path.endswith("dm_agent/tools/files.py"):
+                return True
+            if frame.name in {
+                "session_dirs",
+                "_parse_dirs_header",
+                "_dir_header_count",
+                "_dir_more_entries_note",
+            }:
+                return True
+        return False
+
+    def guarded_walk(*args, **kwargs):
+        if _dirs_frame():
+            raise AssertionError("session_dirs must not walk the workspace")
+        return real_walk(*args, **kwargs)
+
+    def guarded_iterdir(self, *args, **kwargs):
+        if _dirs_frame():
+            raise AssertionError("session_dirs must not list the workspace")
+        return real_iterdir(self, *args, **kwargs)
+
+    def guarded_is_dir(self, *args, **kwargs):
+        if _dirs_frame():
+            raise AssertionError("session_dirs must not stat the workspace")
+        return real_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(files_mod, "list_dir", boom)
+    monkeypatch.setattr("subprocess.run", boom)
+    monkeypatch.setattr("subprocess.Popen", boom)
+    monkeypatch.setattr(os, "walk", guarded_walk)
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+    monkeypatch.setattr(Path, "is_dir", guarded_is_dir)
+
+    normal = "src/你好  2 entries\nsrc/  dir\nREADME.md  file  12B"
+    empty_dir = "notes/空  0 entries"
+    truncated = "pkg  5 entries\na/  dir\n...[3 more entries]"
+    note_in_row = "body  1 entries\nreadme  ...[3 more entries]  file  4B"
+    note_middle = "mid  4 entries\n...[2 more entries]\na/  dir"
+    mix = "mix  8 entries\nname  ...[99 more entries]  file  1B\n...[3 more entries]"
+    buried = "report\nsrc  3 entries\na/  dir"
+    one_space = "one 3 entries"
+    trailing_word = "extra  2 entries extra"
+    malformed_note = "note  3 entries\n...[x more entries]"
+    zeros_header = "zeros  0 entries"
+    leading_zeros = "pad  01 entries"
+    explicit = "def  4 entries\na/  dir\nb  file  1B\nc  file  2B\nd/  dir"
+    none_path_out = "listed  2 entries\na/  dir"
+    early = "early  5 entries\na/  dir"
+    numeric = "num  3 entries\na/  dir"
+    shared = "shared  8 entries\na/  dir"
+    header_fail = "mismatch  1 entries\na/  dir"
+    three_spaces = "three   2 entries"
+    note_trailing_nl = "nl  4 entries\na/  dir\n...[1 more entries]\n"
+    float_out = "a  3 entries\nb/  dir"
+    long_output = "a  1 entries\n" + ("x" * 130)
+    not_a_dir = "Not a directory: missing.py"
+    bad_type = "path must be a string"
+    bad_max = "max_entries must be >= 1"
+    refused = "Refused: path is outside the workspace"
+    none = (None, None)
+    events = [
+        {"session_id": "sess-1", "step": 0, "kind": "session_start", "task": "audit"},
+        {"step": 35, "kind": "tool_result", "call_id": "c-early", "ok": True, "output": early},
+        _call(1, "list_dir", "c-ok", {"path": "src/你好", "max_entries": 50}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-ok", "ok": True, "output": normal},
+        _call(1, "read_file", "c-read", {"path": "a.py", "offset": 1, "limit": 2}),
+        _call(1, "write_file", "c-write", {"path": "notes/out.txt", "content": "x"}),
+        _call(1, "edit_file", "c-edit", {"path": "a.py", "old": "a", "new": "b"}),
+        _call(1, "search", "c-search", {"pattern": "SHOULD-NOT-SEARCH", "path": "src"}),
+        _call(1, "lint_python", "c-lint", {"path": "app.py"}),
+        _call(1, "run_pytest", "c-py", {"path": "tests"}),
+        _call(1, "run_shell", "c-shell", {"command": "echo SHOULD-NOT-LIST"}),
+        {"step": 1, "kind": "tool_result", "call_id": "c-shell", "ok": True, "output": normal},
+        _call(3, "list_dir", "c-empty", {"path": "notes/空"}),
+        {"step": 3, "kind": "tool_result", "call_id": "c-empty", "ok": True, "output": empty_dir},
+        _call(4, "list_dir", "c-trunc", {"path": "pkg", "max_entries": 2}),
+        {"step": 4, "kind": "tool_result", "call_id": "c-trunc", "ok": True, "output": truncated},
+        _call(5, "list_dir", "c-notdir", {"path": "missing.py", "max_entries": True}),
+        {"step": 5, "kind": "tool_result", "call_id": "c-notdir", "ok": False, "output": not_a_dir},
+        _call(6, "list_dir", "c-type", {"path": 12}),
+        {"step": 6, "kind": "tool_result", "call_id": "c-type", "ok": False, "output": bad_type},
+        _call(7, "list_dir", "c-max", {"path": "src", "max_entries": 0}),
+        {"step": 7, "kind": "tool_result", "call_id": "c-max", "ok": False, "output": bad_max},
+        _call(8, "list_dir", "c-refused", {"path": "../secret"}),
+        {"step": 8, "kind": "tool_result", "call_id": "c-refused", "ok": False, "output": refused},
+        _call(9, "list_dir", "c-open", {"path": "open", "max_entries": 5}),
+        _call(10, "list_dir", "c-body", {"path": "body"}),
+        {"step": 10, "kind": "tool_result", "call_id": "c-body", "ok": True, "output": note_in_row},
+        _call(11, "list_dir", "c-middle", {"path": "mid"}),
+        {"step": 11, "kind": "tool_result", "call_id": "c-middle", "ok": True, "output": note_middle},
+        _call(12, "list_dir", "c-mix", {"path": "mix"}),
+        {"step": 12, "kind": "tool_result", "call_id": "c-mix", "ok": True, "output": mix},
+        _call(13, "list_dir", "c-buried", {"path": "buried"}),
+        {"step": 13, "kind": "tool_result", "call_id": "c-buried", "ok": True, "output": buried},
+        _call(14, "list_dir", "c-onespace", {"path": "one"}),
+        {"step": 14, "kind": "tool_result", "call_id": "c-onespace", "ok": True, "output": one_space},
+        _call(15, "list_dir", "c-extra", {"path": "extra"}),
+        {"step": 15, "kind": "tool_result", "call_id": "c-extra", "ok": True, "output": trailing_word},
+        _call(16, "list_dir", "c-badnote", {"path": "note"}),
+        {"step": 16, "kind": "tool_result", "call_id": "c-badnote", "ok": True, "output": malformed_note},
+        _call(17, "list_dir", "c-zeros", {"path": "zeros"}),
+        {"step": 17, "kind": "tool_result", "call_id": "c-zeros", "ok": True, "output": zeros_header},
+        _call(18, "list_dir", "c-pad", {"path": "pad"}),
+        {"step": 18, "kind": "tool_result", "call_id": "c-pad", "ok": True, "output": leading_zeros},
+        _call(19, "list_dir", "c-strmax", {"path": "str", "max_entries": "200"}),
+        {"step": 19, "kind": "tool_result", "call_id": "c-strmax", "ok": True, "output": "ran"},
+        _call(20, "list_dir", "c-explicit", {"path": "def", "max_entries": 200}),
+        {"step": 20, "kind": "tool_result", "call_id": "c-explicit", "ok": True, "output": explicit},
+        _call(21, "list_dir", "c-neg", {"path": "neg", "max_entries": -1}),
+        {"step": 21, "kind": "tool_result", "call_id": "c-neg", "ok": False, "output": bad_max},
+        _call(22, "list_dir", "c-none-path", {"path": None, "max_entries": 4}),
+        {"step": 22, "kind": "tool_result", "call_id": "c-none-path", "ok": True, "output": none_path_out},
+        _call(23, "list_dir", "c-space", {"path": "  "}),
+        {"step": 23, "kind": "tool_result", "call_id": "c-space", "ok": True, "output": "ok"},
+        _call(24, "list_dir", "c-empty-path", {"path": ""}),
+        {"step": 24, "kind": "tool_result", "call_id": "c-empty-path", "ok": True, "output": ""},
+        _call(25, "list_dir", "c-dot", {"path": "./src/../src"}),
+        {"step": 25, "kind": "tool_result", "call_id": "c-dot", "ok": True, "output": "dot"},
+        _call(26, "list_dir", "c-long", {"path": "a\nb", "max_entries": 1}),
+        {"step": 26, "kind": "tool_result", "call_id": "c-long", "ok": False, "output": long_output},
+        {
+            "step": 26,
+            "kind": "tool_call",
+            "tool": "list_dir ",
+            "call_id": "c-space-name",
+            "arguments": {"path": "ignored-space"},
+        },
+        {
+            "step": 26,
+            "kind": "tool_call",
+            "tool": "List_dir",
+            "call_id": "c-case",
+            "arguments": {"path": "ignored-case"},
+        },
+        {
+            "step": 26,
+            "kind": "tool_call",
+            "tool": "listdir",
+            "call_id": "c-listdir",
+            "arguments": {"path": "ignored-listdir"},
+        },
+        {
+            "step": 26,
+            "kind": "tool_call",
+            "tool": None,
+            "call_id": "c-none-tool",
+            "arguments": {"path": "ignored-none"},
+        },
+        _call(27, "list_dir", "c-float", {"path": "a", "max_entries": 1.5}),
+        {"step": 27, "kind": "tool_result", "call_id": "c-float", "ok": True, "output": float_out},
+        _call(28, "list_dir", "c-num", {"path": "num", "max_entries": 3}),
+        {"step": 28, "kind": "tool_result", "call_id": "c-num", "ok": 1, "output": numeric},
+        _call(29, "list_dir", "c-flip", {"path": "flip"}),
+        {"step": 29, "kind": "tool_result", "call_id": "c-flip", "ok": True, "output": normal},
+        {"step": 29, "kind": "tool_result", "call_id": "c-flip", "ok": False, "output": "second failed"},
+        {"step": 30, "kind": "tool_call", "tool": "list_dir", "arguments": {"path": "pwd"}},
+        _call(30, "list_dir", "", {"path": "ls"}),
+        {"step": 30, "kind": "tool_result", "call_id": "", "ok": True, "output": "ignored-empty-id"},
+        {
+            "step": 31,
+            "kind": "tool_call",
+            "tool": "list_dir",
+            "call_id": 7,
+            "arguments": {"path": "true.py", "max_entries": 1},
+        },
+        {
+            "step": True,
+            "kind": "tool_call",
+            "tool": "list_dir",
+            "call_id": "c-list",
+            "arguments": ["src"],
+        },
+        {"step": 32, "kind": "tool_call", "tool": "list_dir", "call_id": "c-no-args"},
+        {"step": 32, "kind": "tool_result", "call_id": "c-no-args", "ok": False},
+        _call(33, "list_dir", "c-omit", {}),
+        {"step": 33, "kind": "tool_result", "call_id": "c-omit", "ok": True, "output": "ran"},
+        _call(34, "list_dir", "c-shared", {"path": "first.py"}),
+        _call(34, "list_dir", "c-shared", {"path": "second.py", "max_entries": 8}),
+        {"step": 34, "kind": "tool_result", "call_id": "c-shared", "ok": True, "output": shared},
+        _call(35, "list_dir", "c-early", {"path": "early"}),
+        _call(36, "list_dir", "c-drop", {"path": "drop", "max_entries": 2}),
+        {"step": 36, "kind": "tool_result", "call_id": "c-drop", "ok": False, "output": normal},
+        {"step": 36, "kind": "tool_result", "call_id": "c-drop", "ok": True, "output": 5},
+        _call(37, "list_dir", " ", {"path": "space.py"}),
+        {"step": 37, "kind": "tool_result", "call_id": " ", "ok": False, "output": "id kept"},
+        _call(0, "list_dir", "c-zero", {"path": "zero"}),
+        {"step": 0, "kind": "tool_result", "call_id": "c-zero", "ok": True, "output": "zero"},
+        _call(-1, "list_dir", "c-negstep", {"path": "negstep"}),
+        {"step": -1, "kind": "tool_result", "call_id": "c-negstep", "ok": True, "output": "neg"},
+        {
+            "step": 1.5,
+            "kind": "tool_call",
+            "tool": "list_dir",
+            "call_id": "c-float-step",
+            "arguments": {"path": "f"},
+        },
+        _call(38, "list_dir", "c-words", {"path": "ghost"}),
+        {
+            "step": 38,
+            "kind": "tool_result",
+            "call_id": "c-words",
+            "ok": True,
+            "output": "Not a directory: ghost",
+        },
+        _call(39, "list_dir", "c-header-fail", {"path": "mismatch", "max_entries": 1}),
+        {
+            "step": 39,
+            "kind": "tool_result",
+            "call_id": "c-header-fail",
+            "ok": False,
+            "output": header_fail,
+        },
+        _call(40, "list_dir", "c-three", {"path": "three"}),
+        {"step": 40, "kind": "tool_result", "call_id": "c-three", "ok": True, "output": three_spaces},
+        _call(41, "list_dir", "c-nlnote", {"path": "nl"}),
+        {
+            "step": 41,
+            "kind": "tool_result",
+            "call_id": "c-nlnote",
+            "ok": True,
+            "output": note_trailing_nl,
+        },
+        {
+            "step": 42,
+            "kind": "tool_result",
+            "tool": "list_dir",
+            "call_id": "c-ghost",
+            "ok": False,
+            "output": "ghost  1 entries\n",
+        },
+        {"step": 42, "kind": "error", "content": "boom"},
+        {"step": 42, "kind": "final", "content": "done"},
+        {"step": 42, "kind": "thought", "content": "nope"},
+    ]
+    expected_calls = [
+        _dirs_row(1, "c-ok", "src/你好", 50, "ok", 2, False, normal),
+        _dirs_row(3, "c-empty", "notes/空", None, "ok", 0, False, empty_dir),
+        _dirs_row(4, "c-trunc", "pkg", 2, "ok", 5, True, truncated),
+        _dirs_row(5, "c-notdir", "missing.py", None, "failed", *none, not_a_dir),
+        _dirs_row(6, "c-type", None, None, "failed", *none, bad_type),
+        _dirs_row(7, "c-max", "src", 0, "failed", *none, bad_max),
+        _dirs_row(8, "c-refused", "../secret", None, "failed", *none, refused),
+        _dirs_row(9, "c-open", "open", 5, "unpaired", *none, None),
+        _dirs_row(10, "c-body", "body", None, "ok", 1, False, note_in_row),
+        _dirs_row(11, "c-middle", "mid", None, "ok", 4, True, note_middle),
+        _dirs_row(12, "c-mix", "mix", None, "ok", 8, True, mix),
+        _dirs_row(13, "c-buried", "buried", None, "ok", *none, buried),
+        _dirs_row(14, "c-onespace", "one", None, "ok", *none, one_space),
+        _dirs_row(15, "c-extra", "extra", None, "ok", *none, trailing_word),
+        _dirs_row(16, "c-badnote", "note", None, "ok", 3, False, malformed_note),
+        _dirs_row(17, "c-zeros", "zeros", None, "ok", 0, False, zeros_header),
+        _dirs_row(18, "c-pad", "pad", None, "ok", 1, False, leading_zeros),
+        _dirs_row(19, "c-strmax", "str", None, "ok", *none, "ran"),
+        _dirs_row(20, "c-explicit", "def", 200, "ok", 4, False, explicit),
+        _dirs_row(21, "c-neg", "neg", -1, "failed", *none, bad_max),
+        _dirs_row(22, "c-none-path", None, 4, "ok", 2, False, none_path_out),
+        _dirs_row(23, "c-space", "  ", None, "ok", *none, "ok"),
+        _dirs_row(24, "c-empty-path", "", None, "ok", *none, ""),
+        _dirs_row(25, "c-dot", "./src/../src", None, "ok", *none, "dot"),
+        _dirs_row(26, "c-long", "a\nb", 1, "failed", 1, False, long_output),
+        _dirs_row(27, "c-float", "a", None, "ok", 3, False, float_out),
+        _dirs_row(28, "c-num", "num", 3, "failed", 3, False, numeric),
+        _dirs_row(29, "c-flip", "flip", None, "failed", *none, "second failed"),
+        _dirs_row(30, None, "pwd", None, "unpaired", *none, None),
+        _dirs_row(30, None, "ls", None, "unpaired", *none, None),
+        _dirs_row(31, None, "true.py", 1, "unpaired", *none, None),
+        _dirs_row(None, "c-list", None, None, "unpaired", *none, None),
+        _dirs_row(32, "c-no-args", None, None, "failed", *none, None),
+        _dirs_row(33, "c-omit", None, None, "ok", *none, "ran"),
+        _dirs_row(34, "c-shared", "first.py", None, "ok", 8, False, shared),
+        _dirs_row(34, "c-shared", "second.py", 8, "ok", 8, False, shared),
+        _dirs_row(35, "c-early", "early", None, "ok", 5, False, early),
+        _dirs_row(36, "c-drop", "drop", 2, "ok", *none, None),
+        _dirs_row(37, " ", "space.py", None, "failed", *none, "id kept"),
+        _dirs_row(0, "c-zero", "zero", None, "ok", *none, "zero"),
+        _dirs_row(-1, "c-negstep", "negstep", None, "ok", *none, "neg"),
+        _dirs_row(None, "c-float-step", "f", None, "unpaired", *none, None),
+        _dirs_row(38, "c-words", "ghost", None, "ok", *none, "Not a directory: ghost"),
+        _dirs_row(39, "c-header-fail", "mismatch", 1, "failed", 1, False, header_fail),
+        _dirs_row(40, "c-three", "three", None, "ok", 2, False, three_spaces),
+        _dirs_row(41, "c-nlnote", "nl", None, "ok", 4, True, note_trailing_nl),
+    ]
+    try:
+        payload = session_dirs(events)
+    finally:
+        monkeypatch.setattr(os, "walk", real_walk)
+        monkeypatch.setattr(Path, "iterdir", real_iterdir)
+        monkeypatch.setattr(Path, "is_dir", real_is_dir)
+    n_ok = sum(row["status"] == "ok" for row in expected_calls)
+    n_failed = sum(row["status"] == "failed" for row in expected_calls)
+    n_unpaired = sum(row["status"] == "unpaired" for row in expected_calls)
+    assert list(payload) == ["session_id", "n", "n_ok", "n_failed", "n_unpaired", "calls"]
+    assert payload == {
+        "session_id": "sess-1",
+        "n": len(expected_calls),
+        "n_ok": n_ok,
+        "n_failed": n_failed,
+        "n_unpaired": n_unpaired,
+        "calls": expected_calls,
+    }
+    assert payload["n_ok"] + payload["n_failed"] + payload["n_unpaired"] == payload["n"]
+    keys = [
+        "step",
+        "call_id",
+        "path",
+        "max_entries",
+        "status",
+        "entries",
+        "truncated",
+        "output",
+    ]
+    for call in payload["calls"]:
+        assert list(call) == keys
+        assert call["status"] in {"ok", "failed", "unpaired"}
+        assert "kind" not in call
+    ids = [call["call_id"] for call in payload["calls"]]
+    assert "c-read" not in ids
+    assert "c-write" not in ids
+    assert "c-edit" not in ids
+    assert "c-search" not in ids
+    assert "c-lint" not in ids
+    assert "c-py" not in ids
+    assert "c-shell" not in ids
+    assert "c-ghost" not in ids
+    assert "c-space-name" not in ids
+    assert "c-case" not in ids
+    assert "c-listdir" not in ids
+    assert "c-none-tool" not in ids
+    paths = [call["path"] for call in payload["calls"]]
+    assert "ignored-space" not in paths
+    assert "ignored-case" not in paths
+    assert "ignored-listdir" not in paths
+    assert "ignored-none" not in paths
+    outputs = [call["output"] for call in payload["calls"]]
+    joined = "".join(item or "" for item in outputs)
+    assert "SHOULD-NOT-LIST" not in joined
+    assert "SHOULD-NOT-SEARCH" not in joined
+    assert "ignored-empty-id" not in joined
+    assert "ghost  1 entries" not in joined
+    omit = next(call for call in payload["calls"] if call["call_id"] == "c-omit")
+    assert omit["path"] is None
+    assert omit["path"] != "."
+    assert omit["max_entries"] is None
+    assert omit["max_entries"] != 200
+    assert omit["entries"] is None
+    none_path = next(call for call in payload["calls"] if call["call_id"] == "c-none-path")
+    assert none_path["path"] is None
+    assert none_path["max_entries"] == 4
+    assert none_path["entries"] == 2
+    notdir = next(call for call in payload["calls"] if call["call_id"] == "c-notdir")
+    assert notdir["status"] == "failed"
+    assert notdir["max_entries"] is None
+    assert notdir["entries"] is None
+    assert notdir["truncated"] is None
+    assert notdir["output"] == "Not a directory: missing.py"
+    trunc_row = next(call for call in payload["calls"] if call["call_id"] == "c-trunc")
+    assert trunc_row["entries"] == 5
+    assert trunc_row["truncated"] is True
+    assert trunc_row["max_entries"] == 2
+    zeros_row = next(call for call in payload["calls"] if call["call_id"] == "c-zeros")
+    assert zeros_row["entries"] == 0
+    assert zeros_row["truncated"] is False
+    body = next(call for call in payload["calls"] if call["call_id"] == "c-body")
+    assert body["entries"] == 1
+    assert body["truncated"] is False
+    assert "...[3 more entries]" in body["output"]
+    words = next(call for call in payload["calls"] if call["call_id"] == "c-words")
+    assert words["status"] == "ok"
+    assert words["entries"] is None
+    assert "Not a directory" in words["output"]
+    header_fail_row = next(call for call in payload["calls"] if call["call_id"] == "c-header-fail")
+    assert header_fail_row["status"] == "failed"
+    assert header_fail_row["entries"] == 1
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-max")["max_entries"] == 0
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-strmax")["max_entries"] is None
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-float")["max_entries"] is None
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-explicit")["max_entries"] == 200
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-neg")["max_entries"] == -1
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-dot")["path"] == "./src/../src"
+    assert next(call for call in payload["calls"] if call["call_id"] == " ")["call_id"] == " "
+    assert next(call for call in payload["calls"] if call["call_id"] == "c-drop")["output"] is None
+    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "src").exists()
+    assert not (tmp_path / "pkg").exists()
+
+    text = format_dirs(payload)
+    assert text.startswith(
+        f"session sess-1\ndirs calls={payload['n']} ok={payload['n_ok']} "
+        f"failed={payload['n_failed']} unpaired={payload['n_unpaired']}\n"
+    )
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+
+    def preview(value: str) -> str:
+        flat = " ".join(value.splitlines())
+        if len(flat) <= 120:
+            return flat
+        return flat[:117] + "..."
+
+    def block(call_id: str) -> str:
+        marker = f"call_id={call_id} "
+        start = text.index(marker)
+        line_start = text.rfind("\n", 0, start) + 1
+        rest = text[line_start:]
+        end = rest.find("\n\n")
+        if end == -1:
+            return rest[:-1] if rest.endswith("\n") else rest
+        return rest[:end]
+
+    assert block("c-ok") == (
+        "step=1 call_id=c-ok status=ok max_entries=50\n"
+        "  path: src/你好\n"
+        "  result: entries=2 truncated=false\n"
+        f"  output: {preview(normal)}"
+    )
+    assert block("c-empty") == (
+        "step=3 call_id=c-empty status=ok\n"
+        "  path: notes/空\n"
+        "  result: entries=0 truncated=false\n"
+        f"  output: {preview(empty_dir)}"
+    )
+    assert block("c-trunc") == (
+        "step=4 call_id=c-trunc status=ok max_entries=2\n"
+        "  path: pkg\n"
+        "  result: entries=5 truncated=true\n"
+        f"  output: {preview(truncated)}"
+    )
+    assert "result:" not in block("c-notdir")
+    assert "max_entries=" not in block("c-notdir")
+    assert block("c-notdir") == (
+        "step=5 call_id=c-notdir status=failed\n"
+        "  path: missing.py\n"
+        "  output: Not a directory: missing.py"
+    )
+    assert block("c-open") == "step=9 call_id=c-open status=unpaired max_entries=5\n  path: open"
+    assert block("c-omit") == (
+        "step=33 call_id=c-omit status=ok\n"
+        "  path: (none)\n"
+        "  output: ran"
+    )
+    assert block("c-max") == (
+        "step=7 call_id=c-max status=failed max_entries=0\n"
+        "  path: src\n"
+        "  output: max_entries must be >= 1"
+    )
+    assert block("c-empty-path") == "step=24 call_id=c-empty-path status=ok\n  path: \n  output:"
+    assert block("c-long") == (
+        "step=26 call_id=c-long status=failed max_entries=1\n"
+        "  path:\n"
+        "    a\n"
+        "    b\n"
+        "  result: entries=1 truncated=false\n"
+        f"  output: {preview(long_output)}"
+    )
+    assert long_output not in text
+    assert ("x" * 120) not in text
+    assert block("c-zero") == "step=0 call_id=c-zero status=ok\n  path: zero\n  output: zero"
+    assert block("c-negstep") == (
+        "step=-1 call_id=c-negstep status=ok\n  path: negstep\n  output: neg"
+    )
+    assert block("c-list") == "step=? call_id=c-list status=unpaired\n  path: (none)"
+    assert block("c-dot") == "step=25 call_id=c-dot status=ok\n  path: ./src/../src\n  output: dot"
+    assert (
+        "step=37 call_id=  status=failed\n"
+        "  path: space.py\n"
+        "  output: id kept"
+    ) in text
+    assert "SHOULD-NOT-LIST" not in text
+    assert "SHOULD-NOT-SEARCH" not in text
+    assert "ignored-space" not in text
+    assert "你好" in text
+    assert "truncated=true" in text
+    assert "truncated=false" in text
+    assert "result: entries=0 truncated=false" in text
+
+
+def test_session_dirs_empty_events_and_format() -> None:
+    assert session_dirs([]) == {
+        "session_id": "",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_dirs(session_dirs([])) == (
+        "session (unknown)\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_dirs({"session_id": "s", "calls": []}) == (
+        "session s\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_dirs({"session_id": "s", "calls": None}) == (
+        "session s\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_dirs({}) == "session (unknown)\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    assert format_dirs({"session_id": ""}) == (
+        "session (unknown)\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_dirs({"session_id": 12}) == (
+        "session (unknown)\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    assert format_dirs(None) == (  # type: ignore[arg-type]
+        "session (unknown)\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    fallback = session_dirs(
+        [{"kind": "final", "step": 1, "content": "done"}],
+        session_id="from-stem",
+    )
+    assert fallback == {
+        "session_id": "from-stem",
+        "n": 0,
+        "n_ok": 0,
+        "n_failed": 0,
+        "n_unpaired": 0,
+        "calls": [],
+    }
+    assert format_dirs(fallback) == (
+        "session from-stem\ndirs calls=0 ok=0 failed=0 unpaired=0\n"
+    )
+    logged = session_dirs(
+        [
+            {
+                "session_id": "",
+                "kind": "tool_call",
+                "tool": "list_dir",
+                "call_id": "c",
+                "arguments": {"path": "你好"},
+            },
+            {"session_id": "later", "kind": "final", "step": 2, "content": "done"},
+        ],
+        session_id="from-stem",
+    )
+    assert logged["session_id"] == "later"
+    assert logged["n"] == 1
+    assert logged["n_unpaired"] == 1
+    assert logged["calls"] == [
+        _dirs_row(None, "c", "你好", None, "unpaired", None, None, None)
+    ]
+    exact = "y" * 120
+    over = "y" * 121
+    spaced = "   \n  "
+    skipped = format_dirs(
+        {
+            "session_id": "s",
+            "n": True,
+            "n_ok": "1",
+            "n_failed": None,
+            "n_unpaired": 1.5,
+            "calls": [
+                None,
+                "list_dir",
+                {
+                    "step": None,
+                    "call_id": None,
+                    "path": None,
+                    "max_entries": True,
+                    "status": None,
+                    "entries": None,
+                    "truncated": None,
+                    "output": None,
+                },
+                {
+                    "step": 1,
+                    "call_id": "",
+                    "path": "src",
+                    "max_entries": 10,
+                    "status": "ok",
+                    "entries": None,
+                    "truncated": False,
+                    "output": "hi\nthere",
+                },
+                {
+                    "step": 2,
+                    "call_id": "c-empty-out",
+                    "path": "",
+                    "max_entries": None,
+                    "status": "ok",
+                    "entries": 0,
+                    "truncated": False,
+                    "output": "",
+                },
+                {
+                    "step": 3,
+                    "call_id": "c-exact",
+                    "path": "tests",
+                    "max_entries": 1,
+                    "status": "failed",
+                    "entries": 9,
+                    "truncated": True,
+                    "output": exact + "\n",
+                },
+                {
+                    "step": 4,
+                    "call_id": "c-over",
+                    "path": "a\n\nb",
+                    "max_entries": "200",
+                    "status": "failed",
+                    "entries": 1,
+                    "truncated": "false",
+                    "output": over,
+                },
+                {
+                    "step": 5,
+                    "call_id": "c-spaces",
+                    "path": "  tests  ",
+                    "max_entries": 0,
+                    "status": "ok",
+                    "entries": 0,
+                    "truncated": False,
+                    "output": spaced,
+                },
+                {
+                    "step": 6,
+                    "call_id": "c-plain",
+                    "path": "p",
+                    "max_entries": False,
+                    "status": "ok",
+                    "entries": True,
+                    "truncated": True,
+                    "output": 5,
+                },
+                {
+                    "step": -1,
+                    "call_id": "c-trunc-false",
+                    "path": "dir",
+                    "max_entries": -3,
+                    "status": "unpaired",
+                    "entries": 2,
+                    "truncated": False,
+                    "output": None,
+                },
+                {
+                    "step": 7,
+                    "call_id": " ",
+                    "path": "\n",
+                    "max_entries": 9,
+                    "status": "",
+                    "entries": 4,
+                    "truncated": True,
+                    "output": "你好",
+                },
+            ],
+        }
+    )
+    assert skipped == (
+        "session s\n"
+        "dirs calls=0 ok=0 failed=0 unpaired=0\n"
+        "\n"
+        "step=? call_id=(none) status=\n"
+        "  path: (none)\n"
+        "\n"
+        "step=1 call_id=(none) status=ok max_entries=10\n"
+        "  path: src\n"
+        "  output: hi there\n"
+        "\n"
+        "step=2 call_id=c-empty-out status=ok\n"
+        "  path: \n"
+        "  result: entries=0 truncated=false\n"
+        "  output:\n"
+        "\n"
+        "step=3 call_id=c-exact status=failed max_entries=1\n"
+        "  path: tests\n"
+        "  result: entries=9 truncated=true\n"
+        f"  output: {exact}\n"
+        "\n"
+        "step=4 call_id=c-over status=failed\n"
+        "  path:\n"
+        "    a\n"
+        "    \n"
+        "    b\n"
+        "  result: entries=1\n"
+        f"  output: {'y' * 117}...\n"
+        "\n"
+        "step=5 call_id=c-spaces status=ok max_entries=0\n"
+        "  path:   tests  \n"
+        "  result: entries=0 truncated=false\n"
+        "  output: " + (" " * 6) + "\n"
+        "\n"
+        "step=6 call_id=c-plain status=ok\n"
+        "  path: p\n"
+        "\n"
+        "step=-1 call_id=c-trunc-false status=unpaired max_entries=-3\n"
+        "  path: dir\n"
+        "  result: entries=2 truncated=false\n"
+        "\n"
+        "step=7 call_id=  status= max_entries=9\n"
+        "  path:\n"
+        "    \n"
+        "    \n"
+        "  result: entries=4 truncated=true\n"
+        "  output: 你好\n"
+    )
+    over_block = skipped.split("call_id=c-over", 1)[1].split("call_id=c-spaces", 1)[0]
+    assert f"{'y' * 117}..." in over_block
+    assert "y" * 118 not in over_block
+    assert "result:" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
+    assert "max_entries=" not in skipped.split("status=\n", 1)[1].split("call_id=(none) status=ok", 1)[0]
     assert "result:" not in skipped.split("call_id=c-plain", 1)[1].split("call_id=c-trunc-false", 1)[0]
     assert "truncated=true" in skipped
     assert "truncated=false" in skipped

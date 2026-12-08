@@ -84,6 +84,7 @@ dm-agent sessions pytest <id> --workspace examples/demo_workspace
 dm-agent sessions search <id> --workspace examples/demo_workspace
 dm-agent sessions lint <id> --workspace examples/demo_workspace
 dm-agent sessions reads <id> --workspace examples/demo_workspace
+dm-agent sessions dirs <id> --workspace examples/demo_workspace
 dm-agent sessions compare <id-a> <id-b> --workspace examples/demo_workspace
 dm-agent sessions replay <id> --workspace examples/demo_workspace
 ```
@@ -127,6 +128,8 @@ examples/demo_workspace/.dm-agent/sessions/<id>.jsonl
 `dm-agent sessions lint` 只读同一份 JSONL，按日志顺序列出每一次 `lint_python` 调用，包括成功的调用，并带上记下的路径。配对状态是 `ok`、`failed` 或 `unpaired`。结果头的前三行格式正确时，`lint_status`、`files`、`issues` 从该头复制，记下的 0 仍然是 0；第四行正好是 `note: stopped after 200 files` 时 `truncated` 为 true，否则为 false。对不上的输出这些字段为空而不是 0。发现了问题的一次 lint 配对状态是 `failed`，因为工具记下的 `ok` 是 false；`path must be a string`、`Path not found`、`Not a Python file` 这类校验错误没有结构化头，解析字段为空。它不重新执行 lint，不需要 API key，也不会调用模型或对照工作区。空日志和失败的调用仍然成功退出。加上 `--json` 时输出同一份清单，其中包含完整的输出字符串。
 
 `dm-agent sessions reads` 只读同一份 JSONL，按日志顺序列出每一次 `read_file` 调用，包括成功的调用，并带上记下的路径、整数 offset 和 limit。配对状态是 `ok`、`failed` 或 `unpaired`。结果第一行是 `<文本>  lines <start>-<end> of <total>`（`lines` 前两个空格，数字为 ASCII）时，`start_line`、`end_line`、`total_lines` 从该头复制，记下的 0 仍然是 0；后面有一行正好是 `...[N more lines; raise offset or limit]` 时 `truncated` 为 true，否则为 false。对不上的输出这些字段为空而不是 0。空文件头 `lines 0-0 of 0` 会记下 0。`Not a file`、`offset and limit must be >= 1`、二进制拒绝和越过末尾没有结构化头，解析字段为空。路径按日志原文保留，不会解析，也不会填上工具默认的 offset 1 和 limit 400。它不重新执行 `read_file`，不需要 API key，也不会调用模型或去读工作区文件。空日志和失败的调用仍然成功退出。加上 `--json` 时输出同一份清单，其中包含完整的输出字符串。
+
+`dm-agent sessions dirs` 只读同一份 JSONL，按日志顺序列出每一次 `list_dir` 调用，包括成功的调用，并带上记下的路径和整数 max_entries。配对状态是 `ok`、`failed` 或 `unpaired`。结果第一行是 `<文本>  <count> entries`（count 前两个空格，数字为 ASCII，行以 ` entries` 结束）时，`entries` 从该头复制，记下的 0 仍然是 0；后面有一行正好是 `...[N more entries]` 时 `truncated` 为 true，否则为 false。对不上的输出这些字段为空而不是 0。空目录头 `0 entries` 会记下 0。`Not a directory`、`path must be a string`、`max_entries must be >= 1` 没有结构化头，解析字段为空。路径按日志原文保留，不会解析，也不会填上工具默认的 `.` 或 max_entries 200。它不重新执行 `list_dir`，不需要 API key，也不会调用模型或去读工作区。空日志和失败的调用仍然成功退出。加上 `--json` 时输出同一份清单，其中包含完整的输出字符串。
 
 `dm-agent sessions compare` 只读两份已有 JSONL，比较基线会话和候选会话。差值是候选减去基线：回合数、失败条数（与 `failures` 列出的条数相同）、各工具的调用次数，以及成功 `edit_file` / `write_file` 记下的路径。路径按日志原文比较。它不是当前工作区的 diff，也不是模型质量分。不需要 API key，也不会重新执行工具。两边不同时命令仍然成功退出。
 
